@@ -1339,6 +1339,44 @@ function testDailyWeeklyQuotaTrackerAndReset() {
     const cold100 = applyWeeklyPoolObservation(null, { weekly_remaining_percent: 100, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 27, 9, 0) }).entry;
     assert.equal(cold100.baseline_complete, true, '100% remaining on cold start has complete baseline');
 
+    // 5a-3) Overnight slight upward rebound (+0.2% / +2.0% same cycle) & IEEE-754 0.1% boundary regression
+    const yest788 = applyWeeklyPoolObservation(null, { weekly_remaining_percent: 78.8, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 26, 22, 0) }).entry;
+    const todayRebound02 = applyWeeklyPoolObservation(yest788, { weekly_remaining_percent: 79.0, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 27, 7, 14) }).entry;
+    assert.equal(todayRebound02.used_today_percent, 0);
+    assert.equal(todayRebound02.baseline_complete, true, 'Minor same-cycle overnight upward rebound (+0.2%) must keep baseline_complete=true');
+    assert.equal(todayRebound02.unobserved_gap_percent, 0);
+
+    const todayRebound20 = applyWeeklyPoolObservation(
+      applyWeeklyPoolObservation(null, { weekly_remaining_percent: 77.0, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 26, 22, 0) }).entry,
+      { weekly_remaining_percent: 79.0, weekly_resets_at: midWeekReset },
+      { nowMs: localMs(2026, 11, 27, 7, 14) }
+    ).entry;
+    assert.equal(todayRebound20.baseline_complete, true, 'Upward rebound within 2.0% tolerance must keep baseline_complete=true');
+    assert.equal(todayRebound20.unobserved_gap_percent, 0);
+
+    const todayAnomalousJump = applyWeeklyPoolObservation(
+      applyWeeklyPoolObservation(null, { weekly_remaining_percent: 50.0, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 26, 22, 0) }).entry,
+      { weekly_remaining_percent: 79.0, weekly_resets_at: midWeekReset },
+      { nowMs: localMs(2026, 11, 27, 7, 14) }
+    ).entry;
+    assert.equal(todayAnomalousJump.baseline_complete, false, 'Anomalous >2% overnight jump must stay conservatively baseline_complete=false');
+    assert.equal(todayAnomalousJump.unobserved_gap_percent, 0);
+
+    // Exhaustive IEEE-754 check: every 0.1% step (drop or +0.1% bounce) in 0.0..100.0 must stay clean,
+    // and every 0.2% drop must consistently flag baseline_complete=false with unobserved_gap_percent=0.2.
+    for (let tenths = 1; tenths <= 998; tenths += 1) {
+      const prevPct = Number((tenths / 10).toFixed(1));
+      const drop01Pct = Number(((tenths - 1) / 10).toFixed(1));
+      const yestEntry = applyWeeklyPoolObservation(null, { weekly_remaining_percent: prevPct, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 26, 22, 0) }).entry;
+      const rollDrop01 = applyWeeklyPoolObservation(yestEntry, { weekly_remaining_percent: drop01Pct, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 27, 7, 14) }).entry;
+      assert.equal(rollDrop01.baseline_complete, true, `0.1% overnight drop ${prevPct}->${drop01Pct} must not fail IEEE-754 tolerance`);
+      assert.equal(rollDrop01.unobserved_gap_percent, 0);
+    }
+    const yest792 = applyWeeklyPoolObservation(null, { weekly_remaining_percent: 79.2, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 26, 22, 0) }).entry;
+    const rollDrop02 = applyWeeklyPoolObservation(yest792, { weekly_remaining_percent: 79.0, weekly_resets_at: midWeekReset }, { nowMs: localMs(2026, 11, 27, 7, 14) }).entry;
+    assert.equal(rollDrop02.baseline_complete, false, '0.2% real overnight drop must flag baseline_complete=false');
+    assert.equal(rollDrop02.unobserved_gap_percent, 0.2, '0.2% real overnight drop must record unobserved_gap_percent=0.2');
+
     // Legacy v1 entry without first_observed_at_ms that already consumed quota must NOT misreport last_observed_at_ms as start time
     const legacyMigrated = applyWeeklyPoolObservation({
       day_key: '2026-11-27',

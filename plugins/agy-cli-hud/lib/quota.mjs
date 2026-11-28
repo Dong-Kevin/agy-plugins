@@ -10,6 +10,9 @@ const WEEKLY_WINDOW_SEC = 7 * 86_400;
 const RESET_SHIFT_THRESHOLD_SEC = 3600;
 const MIDNIGHT_BRIDGE_MS = 30 * 60_000;
 const HEARTBEAT_REFRESH_MS = 8 * 60_000;
+const OVERNIGHT_DROP_TOLERANCE_PCT = 0.1;
+const OVERNIGHT_REBOUND_TOLERANCE_PCT = 2.0;
+const PCT_EPS = 1e-6;
 const LEDGER_VERSION = 1;
 
 function toEpochSeconds(rawReset, resetInSeconds = null, nowMs = Date.now()) {
@@ -482,16 +485,22 @@ export function applyWeeklyPoolObservation(
       };
     }
 
-    // Clean overnight rollover: zero consumption occurred between yesterday's last observation and today's first
+    // Clean overnight rollover: no unobserved overnight drop occurred between yesterday's last
+    // observation and today's first within the same weekly cycle. Tolerate <= 0.1% rounding noise
+    // (with IEEE-754 epsilon) and minor same-cycle upward server rebound/refund (<= 2.0%) so
+    // non-consumption bounces never falsely mark baseline_complete=false with a 0% gap.
+    const overnightDrop = prev ? (prev.last_remaining_percent - rem) : null;
     const unchangedOvernight = Boolean(
       isPrevYesterday &&
       sameCycleAcrossMidnight &&
-      Math.abs(rem - prev.last_remaining_percent) <= 0.1
+      overnightDrop != null &&
+      overnightDrop <= OVERNIGHT_DROP_TOLERANCE_PCT + PCT_EPS &&
+      overnightDrop >= -(OVERNIGHT_REBOUND_TOLERANCE_PCT + PCT_EPS)
     );
     const untouched = rem >= 99.9;
     const baselineComplete = untouched || unchangedOvernight;
-    const unobservedGap = (!baselineComplete && prev && sameCycleAcrossMidnight && rem < prev.last_remaining_percent - 0.1)
-      ? round1(prev.last_remaining_percent - rem)
+    const unobservedGap = (!baselineComplete && prev && sameCycleAcrossMidnight && overnightDrop != null && overnightDrop > OVERNIGHT_DROP_TOLERANCE_PCT + PCT_EPS)
+      ? round1(overnightDrop)
       : 0;
 
     return {
