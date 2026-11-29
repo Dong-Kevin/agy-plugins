@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ensurePrivateDir, formatLocalDateKey, readJsonSafe, resolveHudPaths, writeJsonAtomic } from '../lib/paths.mjs';
-import { normalizeAgyQuotaMap, updateWeeklyQuotaLedger } from '../lib/quota.mjs';
+import { formatResetCountdown, normalizeAgyQuotaMap, updateWeeklyQuotaLedger } from '../lib/quota.mjs';
 import { formatTokensCompact, formatUsdCompact, formatWeeklyUsedPercent, renderStatusLine } from '../lib/statusline.mjs';
 
 const SELF_PATH = fileURLToPath(import.meta.url);
@@ -272,13 +272,23 @@ async function handleStatuslineFast(args) {
   process.stdout.write('', () => process.exit(0));
 }
 
-async function runSync(args) {
+function parseScopeOverride(args) {
+  const raw = parseFlagValue(args, '--scope', null);
+  if (raw == null) return null;
+  if (raw !== 'cli_only' && raw !== 'all') {
+    throw new Error(`无效 --scope 参数：${raw}（可选：cli_only | all）`);
+  }
+  return raw;
+}
+
+async function runSync(args, { persist = true } = {}) {
   const paths = resolveHudPaths();
   const quiet = args.includes('--quiet');
-  if (quiet && isSyncLockHeld(paths.syncLockPath)) {
-    return;
+  if (persist && quiet && isSyncLockHeld(paths.syncLockPath)) {
+    return null;
   }
-  acquireSyncLock(paths);
+  const locked = persist;
+  if (locked) acquireSyncLock(paths);
   try {
     const [
       { buildSessionMetricsFromIncremental, runIncrementalSync, saveIncrementalState },
@@ -293,7 +303,7 @@ async function runSync(args) {
     ]);
 
     const cfg = loadHudConfig(paths);
-    const scopeArg = parseFlagValue(args, '--scope', null);
+    const scopeArg = parseScopeOverride(args);
     const sessionId = parseFlagValue(args, '--session', null);
     const withColab = args.includes('--with-colab') || args.includes('--colab');
 
@@ -311,7 +321,9 @@ async function runSync(args) {
       try {
         const parsed = JSON.parse(stdinRaw);
         liveFacts = extractLiveStatuslineFacts(parsed);
-        writeJsonAtomic(paths.liveSessionPath, liveFacts, { mode: 0o600, pretty: false });
+        if (persist) {
+          writeJsonAtomic(paths.liveSessionPath, liveFacts, { mode: 0o600, pretty: false });
+        }
       } catch {}
     }
 
@@ -339,19 +351,23 @@ async function runSync(args) {
       colabSummary,
       config: cfg,
       paths,
-      sessionId
+      sessionId,
+      persist
     });
 
-    try {
-      ensurePrivateDir(paths.dataDir);
-      writeFileSync(paths.syncStampPath, String(Date.now()), { mode: 0o600 });
-    } catch {}
+    if (persist) {
+      try {
+        ensurePrivateDir(paths.dataDir);
+        writeFileSync(paths.syncStampPath, String(Date.now()), { mode: 0o600 });
+      } catch {}
+    }
 
     if (!quiet) {
       process.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
     }
+    return snapshot;
   } finally {
-    releaseSyncLock(paths);
+    if (locked) releaseSyncLock(paths);
   }
 }
 
@@ -361,6 +377,60 @@ function formatLocalClockHm(ms) {
   const d = new Date(n);
   if (Number.isNaN(d.getTime())) return '';
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function formatLocalMonthDayHm(epochSec) {
+  const n = Number(epochSec);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function formatSinceResetSubline(winLabel, winStatus, sr, scope, nowSec) {
+  const scopeLabel = scope === 'all' ? '本机 CLI+Desktop' : '本机 CLI';
+  if (winStatus === 'idle_full') {
+    return `  - ${winLabel} 自上次重置: 满额未触发新周期 (已用额度 0% | ${scopeLabel} 0 tokens)`;
+  }
+  if (!sr) {
+    if (winStatus === 'stale_unknown' || winStatus === 'no_reset_anchor') {
+      return `  - ${winLabel} 自上次重置: 缺少有效重置时间锚点（将在下次 agy 对话回调时刷新）`;
+    }
+    return '';
+  }
+
+  const startStr = formatLocalMonthDayHm(sr.window_start_at);
+  const cdStr = sr.window_status === 'active' ? formatResetCountdown(sr.resets_at, nowSec) : '';
+  const timeBits = [];
+  if (startStr) timeBits.push(`${startStr} 起`);
+  if (sr.window_status === 'post_reset_pending_refresh') {
+    timeBits.push('待新回调刷新额度');
+  } else if (cdStr) {
+    timeBits.push(`剩 ${cdStr}`);
+  }
+  const timeTag = timeBits.length ? ` (${timeBits.join(' · ')})` : '';
+
+  const quotaPart = sr.quota_used_percent != null
+    ? `已用额度 ${formatWeeklyUsedPercent(sr.quota_used_percent) || `${sr.quota_used_percent}%`} | `
+    : '';
+  const localDetails = [];
+  if (sr.turns > 0) localDetails.push(`${sr.turns} 轮`);
+  if (sr.cache_hit_percent != null) localDetails.push(`缓存 ${sr.cache_hit_percent}%`);
+  if (sr.api_cost_usd > 0) localDetails.push(`API 等值 ${formatUsdCompact(sr.api_cost_usd)}`);
+  const detailStr = localDetails.length ? ` (${localDetails.join(', ')})` : '';
+
+  let hint = '';
+  if (sr.other_surface_suspected) {
+    hint = scope === 'cli_only'
+      ? '（消耗可能在桌面端或其他设备，可加 --scope all 合并桌面端）'
+      : '（消耗可能来自其他设备或网页端）';
+  }
+
+  return `  - ${winLabel} 自上次重置${timeTag}: ${quotaPart}${scopeLabel} ${formatTokensCompact(sr.tokens)} tokens${detailStr}${hint}`;
 }
 
 function formatReadableStatus(snap) {
@@ -419,6 +489,16 @@ function formatReadableStatus(snap) {
       lines.push(
         `额度 [${p.label}]: 5h 剩余 ${p.five_hour_remaining_percent ?? '--'}% | 周 剩余 ${p.weekly_remaining_percent ?? '--'}%${weeklyTodayPart}`
       );
+      const snapNowSec = Number(snap.updated_at) > 0 ? Number(snap.updated_at) : Math.floor(Date.now() / 1000);
+      const scope = snap.rollups?.scope || 'cli_only';
+      if (p.five_hour_remaining_percent != null || p.five_hour_resets_at != null || p.five_hour_since_reset) {
+        const sub5h = formatSinceResetSubline('5h', p.five_hour_window_status, p.five_hour_since_reset, scope, snapNowSec);
+        if (sub5h) lines.push(sub5h);
+      }
+      if (p.weekly_remaining_percent != null || p.weekly_resets_at != null || p.weekly_since_reset) {
+        const subWk = formatSinceResetSubline('周', p.weekly_window_status, p.weekly_since_reset, scope, snapNowSec);
+        if (subWk) lines.push(subWk);
+      }
     }
   } else {
     lines.push('额度: 暂无实时配额缓存（将在下次 agy 对话回调时自动同步）');
@@ -707,9 +787,9 @@ function printHelp() {
 用法:
   agy-hud render [--lines 1|2|3] [--theme <name>] [--no-color]      读取 agy stdin 输出分层状态栏（默认热路径，兼容 statusline）
   agy-hud statusline [--lines 1|2|3] [--theme <name>] [--no-color]  同 render（向后兼容别名）
-  agy-hud sync [--quiet] [--with-colab]            执行 IncrementalJSONL 增量聚合与快照刷新
-  agy-hud snapshot [--refresh] [--with-colab]      输出 usage-hud.v1.json 机读快照
-  agy-hud status [--json] [--with-colab]           查看当前会话/今日/本月/双池额度/Colab 概览
+  agy-hud sync [--quiet] [--scope cli_only|all] [--with-colab]       执行 IncrementalJSONL 增量聚合与快照刷新
+  agy-hud snapshot [--refresh] [--scope cli_only|all] [--with-colab] 输出 usage-hud.v1.json 机读快照
+  agy-hud status [--json] [--scope cli_only|all] [--with-colab]      查看当前会话/今日/本月/双池自上次重置用量/Colab 概览
   agy-hud watch [--interval 1500]                  非 Solo 终端下的轻量实时看板
   agy-hud theme [list|preview [name]|set <name>]   查看、预览或切换配色主题（mocha/latte/frappe/macchiato/nord/dracula）
   agy-hud install-statusline [--lines 2] [--solo-sync] 安全写入 agy settings.json（Solo 下默认异步旁路防强杀）
@@ -739,17 +819,38 @@ async function main() {
   }
   if (cmd === 'snapshot') {
     const paths = resolveHudPaths();
-    if (rest.includes('--refresh') || !existsSync(paths.snapshotPath)) {
-      await runSync(['--quiet', ...(rest.includes('--with-colab') || rest.includes('--colab') ? ['--with-colab'] : [])]);
+    const scopeOverride = parseScopeOverride(rest);
+    const syncFlags = [
+      '--quiet',
+      ...(scopeOverride ? ['--scope', scopeOverride] : []),
+      ...(rest.includes('--with-colab') || rest.includes('--colab') ? ['--with-colab'] : [])
+    ];
+    let snap = null;
+    if (scopeOverride) {
+      const { loadHudConfig } = await import('../lib/snapshot.mjs');
+      const isTempScope = scopeOverride !== loadHudConfig(paths).scope;
+      snap = await runSync(syncFlags, { persist: !isTempScope });
+    } else if (rest.includes('--refresh') || !existsSync(paths.snapshotPath)) {
+      snap = await runSync(syncFlags);
     }
-    const snap = readJsonSafe(paths.snapshotPath, null);
+    if (!snap) snap = readJsonSafe(paths.snapshotPath, null);
     process.stdout.write(`${JSON.stringify(snap || {}, null, 2)}\n`);
     return;
   }
   if (cmd === 'status') {
     const paths = resolveHudPaths();
-    await runSync(['--quiet', ...(rest.includes('--with-colab') || rest.includes('--colab') ? ['--with-colab'] : [])]);
-    const snap = readJsonSafe(paths.snapshotPath, null);
+    const scopeOverride = parseScopeOverride(rest);
+    const syncFlags = [
+      '--quiet',
+      ...(scopeOverride ? ['--scope', scopeOverride] : []),
+      ...(rest.includes('--with-colab') || rest.includes('--colab') ? ['--with-colab'] : [])
+    ];
+    let persist = true;
+    if (scopeOverride) {
+      const { loadHudConfig } = await import('../lib/snapshot.mjs');
+      persist = scopeOverride === loadHudConfig(paths).scope;
+    }
+    const snap = (await runSync(syncFlags, { persist })) || readJsonSafe(paths.snapshotPath, null);
     if (rest.includes('--json')) {
       console.log(JSON.stringify(snap || {}, null, 2));
     } else {

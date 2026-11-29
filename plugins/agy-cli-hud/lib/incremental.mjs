@@ -22,16 +22,29 @@ import {
 } from './paths.mjs';
 import {
   calculateTurnCost,
+  classifyModelQuotaPool,
   extractEffortFromModel,
   formatModelDisplay,
   inferContextWindowSize,
   normalizeModelId
 } from './pricing.mjs';
 
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
 const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 const DEFAULT_SEEN_STEPS_MAX_AGE_MS = 24 * 3_600_000;
+const SLICE_RETENTION_MS = 10 * 86_400_000;
+const SLICE_RETENTION_MINUTES = Math.floor(SLICE_RETENTION_MS / 60_000);
+const POOL_TO_SLICE_PREFIX = {
+  gemini: 'g',
+  non_gemini: 'n',
+  unknown: 'u'
+};
+const SLICE_PREFIX_TO_POOL = {
+  g: 'gemini',
+  n: 'non_gemini',
+  u: 'unknown'
+};
 
 function parseDurationSec(val) {
   if (val == null) return null;
@@ -116,8 +129,48 @@ function emptyFileState(sessionId, source) {
     sqliteTimingSig: null,
     sqliteTiming: null,
     session: emptySessionAcc(sessionId, source),
-    byDay: {}
+    byDay: {},
+    bySlice: {}
   };
+}
+
+function makeSliceKey(poolId, minBucket) {
+  const prefix = POOL_TO_SLICE_PREFIX[poolId] || 'u';
+  return `${prefix}:${minBucket}`;
+}
+
+function parseSliceKey(sliceKey) {
+  if (typeof sliceKey !== 'string') return null;
+  const colonIdx = sliceKey.indexOf(':');
+  if (colonIdx !== 1) return null;
+  const poolId = SLICE_PREFIX_TO_POOL[sliceKey[0]];
+  if (!poolId) return null;
+  const minBucket = Number(sliceKey.slice(2));
+  if (!Number.isInteger(minBucket) || minBucket <= 0) return null;
+  return { poolId, minBucket };
+}
+
+function adjustSliceBucket(bySlice, sliceKey, entry, sign) {
+  if (!bySlice || !sliceKey || !entry) return;
+  const cur = Array.isArray(bySlice[sliceKey]) ? bySlice[sliceKey] : [0, 0, 0, 0, 0, 0, 0];
+  const nextTurns = Math.max(0, Math.round((Number(cur[0]) || 0) + sign * 1));
+  const nextInput = Math.max(0, Math.round((Number(cur[1]) || 0) + sign * (entry.input || 0)));
+  const nextCacheRead = Math.max(0, Math.round((Number(cur[2]) || 0) + sign * (entry.cacheRead || 0)));
+  const nextCacheWrite = Math.max(0, Math.round((Number(cur[3]) || 0) + sign * (entry.cacheWrite || 0)));
+  const nextOutput = Math.max(0, Math.round((Number(cur[4]) || 0) + sign * (entry.output || 0)));
+  const nextCost = Math.max(0, Number(((Number(cur[5]) || 0) + sign * (entry.costUsd || 0)).toFixed(6)));
+  const nextSaved = Math.max(0, Number(((Number(cur[6]) || 0) + sign * (entry.cacheSavedUsd || 0)).toFixed(6)));
+  if (
+    nextTurns <= 0 &&
+    nextInput <= 0 &&
+    nextCacheRead <= 0 &&
+    nextCacheWrite <= 0 &&
+    nextOutput <= 0
+  ) {
+    delete bySlice[sliceKey];
+    return;
+  }
+  bySlice[sliceKey] = [nextTurns, nextInput, nextCacheRead, nextCacheWrite, nextOutput, nextCost, nextSaved];
 }
 
 function extractTurnMetrics(record) {
@@ -196,12 +249,17 @@ function extractTurnMetrics(record) {
   };
 }
 
-function applyTurnDelta(fileState, turn, fallbackMtimeMs) {
+function applyTurnDelta(fileState, turn, fallbackMtimeMs, cutoffMinBucket = null) {
+  const effectiveModel = turn.rawModel || fileState.session.model;
+  const parsedCreatedMs = turn.createdAt ? Date.parse(turn.createdAt) : NaN;
+  const effectiveTsMs = Number.isFinite(parsedCreatedMs) && parsedCreatedMs > 0
+    ? parsedCreatedMs
+    : (Number.isFinite(fallbackMtimeMs) && fallbackMtimeMs > 0 ? fallbackMtimeMs : Date.now());
   const dayKey =
-    formatLocalDateKey(turn.createdAt || fallbackMtimeMs) ||
+    formatLocalDateKey(effectiveTsMs) ||
     formatLocalDateKey(Date.now());
   const priced = calculateTurnCost({
-    model: turn.rawModel || fileState.session.model,
+    model: effectiveModel,
     inputTokens: turn.input,
     cacheReadTokens: turn.cacheRead,
     cacheWriteTokens: turn.cacheWrite,
@@ -209,8 +267,15 @@ function applyTurnDelta(fileState, turn, fallbackMtimeMs) {
     dateStr: dayKey
   });
 
+  const minBucket = Math.floor(effectiveTsMs / 60_000);
+  const poolId = classifyModelQuotaPool(effectiveModel);
+  const sliceKey = (cutoffMinBucket == null || minBucket >= cutoffMinBucket)
+    ? makeSliceKey(poolId, minBucket)
+    : null;
+
   const nextEntry = {
     dayKey,
+    sliceKey,
     input: turn.input,
     cacheRead: turn.cacheRead,
     cacheWrite: turn.cacheWrite,
@@ -218,6 +283,10 @@ function applyTurnDelta(fileState, turn, fallbackMtimeMs) {
     costUsd: priced.costUsd,
     cacheSavedUsd: priced.cacheSavedUsd
   };
+
+  if (!fileState.bySlice || typeof fileState.bySlice !== 'object') {
+    fileState.bySlice = {};
+  }
 
   const sess = fileState.session;
   const prev = turn.stepKey ? fileState.seenSteps[turn.stepKey] : null;
@@ -239,6 +308,9 @@ function applyTurnDelta(fileState, turn, fallbackMtimeMs) {
       prevDay.outputTokens = Math.max(0, prevDay.outputTokens - prev.output);
       prevDay.costUsd = Math.max(0, prevDay.costUsd - prev.costUsd);
       prevDay.cacheSavedUsd = Math.max(0, prevDay.cacheSavedUsd - prev.cacheSavedUsd);
+    }
+    if (prev.sliceKey && fileState.bySlice[prev.sliceKey]) {
+      adjustSliceBucket(fileState.bySlice, prev.sliceKey, prev, -1);
     }
   } else {
     sess.turns += 1;
@@ -262,6 +334,10 @@ function applyTurnDelta(fileState, turn, fallbackMtimeMs) {
   dayBucket.outputTokens += nextEntry.output;
   dayBucket.costUsd += nextEntry.costUsd;
   dayBucket.cacheSavedUsd += nextEntry.cacheSavedUsd;
+
+  if (nextEntry.sliceKey) {
+    adjustSliceBucket(fileState.bySlice, nextEntry.sliceKey, nextEntry, 1);
+  }
 
   if (turn.stepKey) {
     fileState.seenSteps[turn.stepKey] = nextEntry;
@@ -320,7 +396,7 @@ function applyTurnDelta(fileState, turn, fallbackMtimeMs) {
   }
 }
 
-function processTranscriptRecord(state, rec, fallbackMtimeMs) {
+function processTranscriptRecord(state, rec, fallbackMtimeMs, cutoffMinBucket = null) {
   if (!rec || typeof rec !== 'object') return;
   const type = String(rec.type || '');
   const ts = String(rec.created_at || rec.timestamp || '').trim();
@@ -346,11 +422,11 @@ function processTranscriptRecord(state, rec, fallbackMtimeMs) {
 
   const turn = extractTurnMetrics(rec);
   if (turn) {
-    applyTurnDelta(state, turn, fallbackMtimeMs);
+    applyTurnDelta(state, turn, fallbackMtimeMs, cutoffMinBucket);
   }
 }
 
-export function scanTranscriptFileIncremental(filePath, prevState, { sessionId, source = 'cli' }) {
+export function scanTranscriptFileIncremental(filePath, prevState, { sessionId, source = 'cli', cutoffMinBucket = null }) {
   let st;
   try {
     st = statSync(filePath);
@@ -392,7 +468,7 @@ export function scanTranscriptFileIncremental(filePath, prevState, { sessionId, 
         } catch {
           continue;
         }
-        processTranscriptRecord(state, rec, st.mtimeMs);
+        processTranscriptRecord(state, rec, st.mtimeMs, cutoffMinBucket);
       }
     }
 
@@ -401,7 +477,7 @@ export function scanTranscriptFileIncremental(filePath, prevState, { sessionId, 
     if (trimmedCarry && trimmedCarry[0] === '{' && trimmedCarry[trimmedCarry.length - 1] === '}') {
       try {
         const rec = JSON.parse(trimmedCarry);
-        processTranscriptRecord(state, rec, st.mtimeMs);
+        processTranscriptRecord(state, rec, st.mtimeMs, cutoffMinBucket);
         carry = '';
       } catch {
         // Keep incomplete JSON line in carry buffer
@@ -476,21 +552,26 @@ export function runIncrementalSync({
     targets.push(...listBrainTranscripts(paths.desktopBrainDir, 'desktop'));
   }
 
+  const nowMs = now instanceof Date ? now.getTime() : Date.now();
+  const cutoffMinBucket = Math.floor(nowMs / 60_000) - SLICE_RETENTION_MINUTES;
+
   let changedAny = false;
   const activePaths = new Set();
   for (const item of targets) {
     activePaths.add(item.filePath);
     const prev = state.files[item.filePath];
-    const { state: next, changed } = scanTranscriptFileIncremental(item.filePath, prev, item);
+    const { state: next, changed } = scanTranscriptFileIncremental(item.filePath, prev, {
+      ...item,
+      cutoffMinBucket
+    });
     if (next) {
       state.files[item.filePath] = next;
       if (changed) changedAny = true;
     }
   }
 
-  // Prune deleted files and trim seenSteps on inactive historical sessions (>24h)
-  // so incremental_state.v1.json stays compact without affecting session/byDay totals.
-  const nowMs = now instanceof Date ? now.getTime() : Date.now();
+  // Prune deleted files, trim seenSteps on inactive historical sessions (>24h),
+  // and expire minute slices older than SLICE_RETENTION_MS (10d) so state stays compact.
   const maxStepAge = Number.isFinite(seenStepsMaxAgeMs) && seenStepsMaxAgeMs > 0
     ? seenStepsMaxAgeMs
     : DEFAULT_SEEN_STEPS_MAX_AGE_MS;
@@ -510,6 +591,15 @@ export function runIncrementalSync({
     ) {
       fState.seenSteps = {};
       changedAny = true;
+    }
+    if (fState && fState.bySlice && typeof fState.bySlice === 'object') {
+      for (const sKey of Object.keys(fState.bySlice)) {
+        const parsed = parseSliceKey(sKey);
+        if (!parsed || parsed.minBucket < cutoffMinBucket) {
+          delete fState.bySlice[sKey];
+          changedAny = true;
+        }
+      }
     }
   }
 
@@ -635,6 +725,94 @@ export function runIncrementalSync({
         last_7d_tokens: last7Keys.map((k) => Math.round(last7Totals[k] || 0))
       }
     }
+  };
+}
+
+export function aggregateUsageSince(
+  incrementalState,
+  { scope = 'cli_only', poolId = null, sinceMs, untilMs = null } = {}
+) {
+  const empty = {
+    tokens: 0,
+    input_tokens: 0,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+    output_tokens: 0,
+    turns: 0,
+    sessions: 0,
+    cache_hit_percent: null,
+    api_cost_usd: 0,
+    cache_saved_usd: 0
+  };
+  if (!incrementalState || !incrementalState.files || typeof incrementalState.files !== 'object') {
+    return empty;
+  }
+  const startMs = Number(sinceMs);
+  if (!Number.isFinite(startMs) || startMs <= 0) {
+    return empty;
+  }
+  const endMs = untilMs != null ? Number(untilMs) : null;
+  if (endMs !== null && (!Number.isFinite(endMs) || endMs < startMs)) {
+    return empty;
+  }
+  const startMin = Math.floor(startMs / 60_000);
+  const endMin = endMs !== null ? Math.floor(endMs / 60_000) : Infinity;
+
+  let turns = 0;
+  let input = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let output = 0;
+  let costUsd = 0;
+  let cacheSavedUsd = 0;
+  let sessions = 0;
+
+  for (const fState of Object.values(incrementalState.files)) {
+    if (!fState || !fState.bySlice || typeof fState.bySlice !== 'object') continue;
+    if (scope === 'cli_only' && fState.source !== 'cli') continue;
+
+    let sessionHit = false;
+    for (const [sKey, arr] of Object.entries(fState.bySlice)) {
+      if (!Array.isArray(arr) || arr.length < 7) continue;
+      const parsed = parseSliceKey(sKey);
+      if (!parsed) continue;
+      if (poolId && parsed.poolId !== poolId) continue;
+      if (parsed.minBucket < startMin || parsed.minBucket > endMin) continue;
+
+      const t = Math.max(0, Number(arr[0]) || 0);
+      const inp = Math.max(0, Number(arr[1]) || 0);
+      const cr = Math.max(0, Number(arr[2]) || 0);
+      const cw = Math.max(0, Number(arr[3]) || 0);
+      const out = Math.max(0, Number(arr[4]) || 0);
+      const c = Math.max(0, Number(arr[5]) || 0);
+      const sv = Math.max(0, Number(arr[6]) || 0);
+      if (t <= 0 && inp <= 0 && cr <= 0 && cw <= 0 && out <= 0) continue;
+
+      turns += t;
+      input += inp;
+      cacheRead += cr;
+      cacheWrite += cw;
+      output += out;
+      costUsd += c;
+      cacheSavedUsd += sv;
+      sessionHit = true;
+    }
+    if (sessionHit) sessions += 1;
+  }
+
+  const prompt = input + cacheRead + cacheWrite;
+  const total = prompt + output;
+  return {
+    tokens: Math.round(total),
+    input_tokens: Math.round(input),
+    cache_read_tokens: Math.round(cacheRead),
+    cache_write_tokens: Math.round(cacheWrite),
+    output_tokens: Math.round(output),
+    turns: Math.round(turns),
+    sessions,
+    cache_hit_percent: prompt > 0 ? Number(((cacheRead / prompt) * 100).toFixed(1)) : null,
+    api_cost_usd: Number(costUsd.toFixed(4)),
+    cache_saved_usd: Number(cacheSavedUsd.toFixed(4))
   };
 }
 

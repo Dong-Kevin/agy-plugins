@@ -4,6 +4,7 @@
  */
 
 import { existsSync } from 'node:fs';
+import { aggregateUsageSince } from './incremental.mjs';
 import { formatLocalDateKey, readJsonSafe, resolveHudPaths, writeJsonAtomic } from './paths.mjs';
 import { extractEffortFromModel, formatModelDisplay, normalizeModelId, resolvePlanMonthlyUsd } from './pricing.mjs';
 import {
@@ -12,6 +13,7 @@ import {
   extractTodayWeeklyUsageMap,
   normalizeAgyQuotaMap,
   normalizeHostCacheQuotas,
+  resolveQuotaWindowAnchor,
   updateWeeklyQuotaLedger
 } from './quota.mjs';
 import { DEFAULT_THEME, normalizeThemeName } from './themes.mjs';
@@ -123,6 +125,106 @@ export function extractLiveStatuslineFacts(stdinPayload) {
   };
 }
 
+function buildWindowSinceReset({
+  poolId,
+  windowKind,
+  remainingPercent,
+  resetsAtSec,
+  incrementalState,
+  scope,
+  nowMs
+}) {
+  const nowSec = Math.floor(nowMs / 1000);
+  const anchor = resolveQuotaWindowAnchor({
+    windowKind,
+    remainingPercent,
+    resetsAtSec,
+    nowSec
+  });
+
+  let sinceReset = null;
+  if (
+    (anchor.window_status === 'active' || anchor.window_status === 'post_reset_pending_refresh') &&
+    anchor.query_start_at != null
+  ) {
+    const agg = aggregateUsageSince(incrementalState, {
+      scope,
+      poolId,
+      sinceMs: anchor.query_start_at * 1000,
+      untilMs: nowMs + 60_000
+    });
+    sinceReset = {
+      pool_id: poolId,
+      window: windowKind,
+      scope,
+      window_status: anchor.window_status,
+      window_start_at: anchor.window_start_at,
+      resets_at: anchor.resets_at,
+      anchor_source: anchor.anchor_source,
+      quota_remaining_percent: anchor.quota_remaining_percent,
+      quota_used_percent: anchor.quota_used_percent,
+      ...agg,
+      other_surface_suspected: Boolean(
+        anchor.quota_used_percent !== null &&
+        anchor.quota_used_percent >= 1 &&
+        agg.tokens === 0
+      )
+    };
+  } else if (anchor.window_status === 'idle_full') {
+    sinceReset = {
+      pool_id: poolId,
+      window: windowKind,
+      scope,
+      window_status: anchor.window_status,
+      window_start_at: null,
+      resets_at: null,
+      anchor_source: anchor.anchor_source,
+      quota_remaining_percent: anchor.quota_remaining_percent,
+      quota_used_percent: 0,
+      tokens: 0,
+      input_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      output_tokens: 0,
+      turns: 0,
+      sessions: 0,
+      cache_hit_percent: null,
+      api_cost_usd: 0,
+      cache_saved_usd: 0,
+      other_surface_suspected: false
+    };
+  }
+
+  return {
+    used_percent: anchor.quota_used_percent,
+    window_start_at: anchor.window_start_at,
+    window_status: anchor.window_status,
+    since_reset: sinceReset
+  };
+}
+
+function compactPoolsForSummary(pools) {
+  if (!Array.isArray(pools)) return [];
+  return pools.map((p) => {
+    if (!p || typeof p !== 'object') return p;
+    return {
+      id: p.id,
+      label: p.label,
+      five_hour_remaining_percent: p.five_hour_remaining_percent ?? null,
+      five_hour_resets_at: p.five_hour_resets_at ?? null,
+      weekly_remaining_percent: p.weekly_remaining_percent ?? null,
+      weekly_resets_at: p.weekly_resets_at ?? null,
+      weekly_used_today_percent: p.weekly_used_today_percent ?? null,
+      weekly_reset_count_today: p.weekly_reset_count_today ?? 0,
+      weekly_pre_reset_used_percent: p.weekly_pre_reset_used_percent ?? 0,
+      weekly_post_reset_used_percent: p.weekly_post_reset_used_percent ?? null,
+      weekly_baseline_complete: p.weekly_baseline_complete ?? null,
+      weekly_first_observed_at_ms: p.weekly_first_observed_at_ms ?? null,
+      weekly_unobserved_gap_percent: p.weekly_unobserved_gap_percent ?? 0
+    };
+  });
+}
+
 export function composeSnapshot({
   incrementalResult,
   buildSessionFn,
@@ -130,11 +232,16 @@ export function composeSnapshot({
   colabSummary = null,
   config = null,
   paths = resolveHudPaths(),
-  sessionId = null
+  sessionId = null,
+  nowMs = Date.now(),
+  persist = true
 }) {
   const cfg = config || loadHudConfig(paths);
   const live = liveFacts || readJsonSafe(paths.liveSessionPath, null);
-  const nowSec = Math.floor(Date.now() / 1000);
+  const effectiveNowMs = Number.isFinite(Number(nowMs)) && Number(nowMs) > 0
+    ? Math.round(Number(nowMs))
+    : Date.now();
+  const nowSec = Math.floor(effectiveNowMs / 1000);
   const liveAgeSec = live?.observed_at ? Math.max(0, nowSec - Number(live.observed_at)) : Infinity;
   const isFreshUninitializedLive = Boolean(
     !sessionId &&
@@ -217,11 +324,11 @@ export function composeSnapshot({
   };
 
   // Quotas: prefer live statusLine callback -> previous snapshot -> desktop host cache
-  const nowMs = Date.now();
-  const todayKey = incrementalResult?.todayKey || formatLocalDateKey(nowMs);
+  const todayKey = incrementalResult?.todayKey || formatLocalDateKey(effectiveNowMs);
+  const resolvedScope = incrementalResult?.rollups?.scope || cfg.scope;
   let quotas = { source: 'none', stale: true, pools: [] };
   if (live?.quotas?.pools?.length) {
-    const ageSec = Math.floor(nowMs / 1000) - (live.observed_at || 0);
+    const ageSec = nowSec - (live.observed_at || 0);
     quotas = {
       source: live.quotas.source || 'agy_statusline',
       stale: ageSec > 300,
@@ -233,7 +340,7 @@ export function composeSnapshot({
       quotas = { ...prevSnap.quotas, stale: true };
     } else if (existsSync(paths.desktopHostCachePath)) {
       const hostCache = readJsonSafe(paths.desktopHostCachePath, null);
-      const fromDesktop = normalizeHostCacheQuotas(hostCache);
+      const fromDesktop = normalizeHostCacheQuotas(hostCache, effectiveNowMs);
       if (fromDesktop.pools.length) quotas = fromDesktop;
     }
   }
@@ -243,7 +350,7 @@ export function composeSnapshot({
   let quotaLedgerChanged = false;
   if (existsSync(paths.desktopHostCachePath)) {
     const hostCache = readJsonSafe(paths.desktopHostCachePath, null);
-    const desktopObs = extractHostCacheObservations(hostCache, nowMs, { includeStale: false });
+    const desktopObs = extractHostCacheObservations(hostCache, effectiveNowMs, { includeStale: false });
     for (const obs of desktopObs) {
       const updated = updateWeeklyQuotaLedger(quotaLedger, obs.pools, {
         nowMs: obs.observed_at_ms,
@@ -259,7 +366,7 @@ export function composeSnapshot({
       ? Number(live.observed_at_ms)
       : (Number.isFinite(Number(live.observed_at)) && Number(live.observed_at) > 0
           ? Number(live.observed_at) * 1000
-          : nowMs);
+          : effectiveNowMs);
     const updated = updateWeeklyQuotaLedger(quotaLedger, live.quotas.pools, {
       nowMs: liveObsMs,
       onlyIfNewer: true
@@ -267,11 +374,42 @@ export function composeSnapshot({
     quotaLedger = updated.ledger;
     if (updated.changed) quotaLedgerChanged = true;
   }
-  if (quotaLedgerChanged && quotaLedger) {
+  if (persist && quotaLedgerChanged && quotaLedger) {
     writeJsonAtomic(paths.quotaLedgerPath, quotaLedger, { mode: 0o600, pretty: false });
   }
   const dailyWeeklyByPool = extractTodayWeeklyUsageMap(quotaLedger, todayKey);
-  const enrichedPools = attachWeeklyDailyToPools(quotas.pools || [], dailyWeeklyByPool);
+  const enrichedPools = attachWeeklyDailyToPools(quotas.pools || [], dailyWeeklyByPool).map((p) => {
+    if (!p || !p.id) return p;
+    const fiveHrReset = buildWindowSinceReset({
+      poolId: p.id,
+      windowKind: '5h',
+      remainingPercent: p.five_hour_remaining_percent,
+      resetsAtSec: p.five_hour_resets_at,
+      incrementalState: incrementalResult?.state || null,
+      scope: resolvedScope,
+      nowMs: effectiveNowMs
+    });
+    const weeklyReset = buildWindowSinceReset({
+      poolId: p.id,
+      windowKind: 'weekly',
+      remainingPercent: p.weekly_remaining_percent,
+      resetsAtSec: p.weekly_resets_at,
+      incrementalState: incrementalResult?.state || null,
+      scope: resolvedScope,
+      nowMs: effectiveNowMs
+    });
+    return {
+      ...p,
+      five_hour_used_percent: fiveHrReset.used_percent,
+      five_hour_window_start_at: fiveHrReset.window_start_at,
+      five_hour_window_status: fiveHrReset.window_status,
+      five_hour_since_reset: fiveHrReset.since_reset,
+      weekly_used_percent: weeklyReset.used_percent,
+      weekly_window_start_at: weeklyReset.window_start_at,
+      weekly_window_status: weeklyReset.window_status,
+      weekly_since_reset: weeklyReset.since_reset
+    };
+  });
 
   const gPool = enrichedPools.find((p) => p.id === 'gemini') || null;
   const ngPool = enrichedPools.find((p) => p.id === 'non_gemini') || null;
@@ -284,11 +422,19 @@ export function composeSnapshot({
     gemini: {
       five_hour: {
         remaining_percent: gPool?.five_hour_remaining_percent ?? null,
-        resets_at: gPool?.five_hour_resets_at ?? null
+        used_percent: gPool?.five_hour_used_percent ?? null,
+        resets_at: gPool?.five_hour_resets_at ?? null,
+        window_start_at: gPool?.five_hour_window_start_at ?? null,
+        window_status: gPool?.five_hour_window_status ?? null,
+        since_reset: gPool?.five_hour_since_reset ?? null
       },
       weekly: {
         remaining_percent: gPool?.weekly_remaining_percent ?? null,
+        used_percent: gPool?.weekly_used_percent ?? null,
         resets_at: gPool?.weekly_resets_at ?? null,
+        window_start_at: gPool?.weekly_window_start_at ?? null,
+        window_status: gPool?.weekly_window_status ?? null,
+        since_reset: gPool?.weekly_since_reset ?? null,
         used_today_percent: gDaily?.used_today_percent ?? null,
         reset_count_today: gDaily?.reset_count_today ?? 0,
         pre_reset_used_percent: gDaily?.pre_reset_used_percent ?? 0,
@@ -301,11 +447,19 @@ export function composeSnapshot({
     non_gemini: {
       five_hour: {
         remaining_percent: ngPool?.five_hour_remaining_percent ?? null,
-        resets_at: ngPool?.five_hour_resets_at ?? null
+        used_percent: ngPool?.five_hour_used_percent ?? null,
+        resets_at: ngPool?.five_hour_resets_at ?? null,
+        window_start_at: ngPool?.five_hour_window_start_at ?? null,
+        window_status: ngPool?.five_hour_window_status ?? null,
+        since_reset: ngPool?.five_hour_since_reset ?? null
       },
       weekly: {
         remaining_percent: ngPool?.weekly_remaining_percent ?? null,
+        used_percent: ngPool?.weekly_used_percent ?? null,
         resets_at: ngPool?.weekly_resets_at ?? null,
+        window_start_at: ngPool?.weekly_window_start_at ?? null,
+        window_status: ngPool?.weekly_window_status ?? null,
+        since_reset: ngPool?.weekly_since_reset ?? null,
         used_today_percent: ngDaily?.used_today_percent ?? null,
         reset_count_today: ngDaily?.reset_count_today ?? 0,
         pre_reset_used_percent: ngDaily?.pre_reset_used_percent ?? 0,
@@ -426,7 +580,7 @@ export function composeSnapshot({
     ng5h: ngPool?.five_hour_remaining_percent ?? null,
     ngw: ngPool?.weekly_remaining_percent ?? null,
     ngw_used_today: ngDaily?.used_today_percent ?? null,
-    pools: quotas.pools,
+    pools: compactPoolsForSummary(quotas.pools),
     colab_connected: Boolean(colab.connected),
     colab_tier: colab.connected ? (colab.tier ?? null) : null,
     colab_cu: colab.connected ? (colab.cu_balance ?? null) : null,
@@ -490,7 +644,9 @@ export function composeSnapshot({
     }
   }
 
-  writeJsonAtomic(paths.snapshotPath, snapshot, { mode: 0o600, pretty: false });
-  writeJsonAtomic(paths.summaryPath, summary, { mode: 0o600, pretty: false });
+  if (persist) {
+    writeJsonAtomic(paths.snapshotPath, snapshot, { mode: 0o600, pretty: false });
+    writeJsonAtomic(paths.summaryPath, summary, { mode: 0o600, pretty: false });
+  }
   return { snapshot, summary };
 }

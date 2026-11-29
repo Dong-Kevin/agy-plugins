@@ -14,8 +14,9 @@ description: 专为 agy CLI 与 Solo 设计的轻量低延迟终端监控与 Col
 ## 常用命令
 
 ```bash
-# 查看当前会话、今日/本月用量、平均缓存、双池额度与 Colab 概览
+# 查看当前会话、今日/本月用量、平均缓存、双池 5h/周自上次重置用量与 Colab 概览（可加 --scope all 临时合并桌面端）
 agy-hud status
+agy-hud status --scope all
 
 # 安装输入栏下方 2 行（默认）或 3 行分层状态栏（自动保留 Solo 桥接）
 agy-hud install-statusline --lines 2

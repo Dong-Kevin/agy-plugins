@@ -6,7 +6,11 @@
 
 import { formatLocalDateKey } from './paths.mjs';
 
-const WEEKLY_WINDOW_SEC = 7 * 86_400;
+export const FIVE_HOUR_WINDOW_SEC = 5 * 3600;
+export const WEEKLY_WINDOW_SEC = 7 * 86_400;
+const FIVE_HOUR_FUTURE_SLACK_SEC = 1800;
+const WEEKLY_FUTURE_SLACK_SEC = 3600;
+const ACTIVE_WINDOW_START_GRACE_SEC = 60;
 const RESET_SHIFT_THRESHOLD_SEC = 3600;
 const MIDNIGHT_BRIDGE_MS = 30 * 60_000;
 const HEARTBEAT_REFRESH_MS = 8 * 60_000;
@@ -652,6 +656,89 @@ export function updateWeeklyQuotaLedger(
     changed,
     todayKey,
     byPool: extractTodayWeeklyUsageMap(ledger, todayKey)
+  };
+}
+
+/**
+ * Resolves the reset-cycle start anchor for a 5h or weekly quota bucket.
+ * Handles active windows, recently passed resets awaiting a fresh statusLine callback,
+ * untouched full windows without a reset timer, and expired stale caches safely.
+ */
+export function resolveQuotaWindowAnchor({
+  windowKind,
+  remainingPercent = null,
+  resetsAtSec = null,
+  nowSec = Math.floor(Date.now() / 1000)
+} = {}) {
+  const isFiveHour = windowKind === '5h';
+  const windowSec = isFiveHour ? FIVE_HOUR_WINDOW_SEC : WEEKLY_WINDOW_SEC;
+  const futureSlackSec = isFiveHour ? FIVE_HOUR_FUTURE_SLACK_SEC : WEEKLY_FUTURE_SLACK_SEC;
+  const rem = clampPercent(remainingPercent);
+  const reset = typeof resetsAtSec === 'number' && Number.isFinite(resetsAtSec) && resetsAtSec > 1_000_000_000
+    ? Math.round(resetsAtSec)
+    : null;
+  const curSec = Number.isFinite(Number(nowSec)) ? Math.round(Number(nowSec)) : Math.floor(Date.now() / 1000);
+
+  if (reset !== null) {
+    const remainingSec = reset - curSec;
+    if (remainingSec > 0 && remainingSec <= windowSec + futureSlackSec) {
+      const windowStartAt = reset - windowSec;
+      return {
+        window_status: 'active',
+        window_start_at: windowStartAt,
+        query_start_at: windowStartAt - ACTIVE_WINDOW_START_GRACE_SEC,
+        resets_at: reset,
+        quota_remaining_percent: rem,
+        quota_used_percent: rem !== null ? round1(Math.max(0, 100 - rem)) : null,
+        anchor_source: 'resets_at_minus_window'
+      };
+    }
+    const elapsedPastReset = curSec - reset;
+    if (elapsedPastReset >= 0 && elapsedPastReset < windowSec) {
+      // Recently crossed the reset boundary before a new statusLine callback arrived:
+      // the passed reset_time itself is the last-reset anchor, while the old remaining %
+      // belongs to the previous cycle and must not be reported as current-cycle usage.
+      return {
+        window_status: 'post_reset_pending_refresh',
+        window_start_at: reset,
+        query_start_at: reset,
+        resets_at: reset,
+        quota_remaining_percent: null,
+        quota_used_percent: null,
+        anchor_source: 'passed_resets_at'
+      };
+    }
+    return {
+      window_status: 'stale_unknown',
+      window_start_at: null,
+      query_start_at: null,
+      resets_at: reset,
+      quota_remaining_percent: null,
+      quota_used_percent: null,
+      anchor_source: 'stale'
+    };
+  }
+
+  if (rem !== null && rem >= 99.9) {
+    return {
+      window_status: 'idle_full',
+      window_start_at: null,
+      query_start_at: null,
+      resets_at: null,
+      quota_remaining_percent: rem,
+      quota_used_percent: 0,
+      anchor_source: 'full_unused'
+    };
+  }
+
+  return {
+    window_status: 'no_reset_anchor',
+    window_start_at: null,
+    query_start_at: null,
+    resets_at: null,
+    quota_remaining_percent: rem,
+    quota_used_percent: rem !== null ? round1(Math.max(0, 100 - rem)) : null,
+    anchor_source: 'none'
   };
 }
 

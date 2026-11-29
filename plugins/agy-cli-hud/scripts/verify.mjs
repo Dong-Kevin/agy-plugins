@@ -34,16 +34,21 @@ import {
   saveColabToken
 } from '../lib/colab.mjs';
 import {
+  aggregateUsageSince,
   buildSessionMetricsFromIncremental,
   runIncrementalSync
 } from '../lib/incremental.mjs';
 import { resolveHudPaths } from '../lib/paths.mjs';
+import { classifyModelQuotaPool } from '../lib/pricing.mjs';
 import {
   applyWeeklyPoolObservation,
   extractHostCacheObservations,
+  FIVE_HOUR_WINDOW_SEC,
   normalizeAgyQuotaMap,
   normalizeHostCacheQuotas,
-  updateWeeklyQuotaLedger
+  resolveQuotaWindowAnchor,
+  updateWeeklyQuotaLedger,
+  WEEKLY_WINDOW_SEC
 } from '../lib/quota.mjs';
 import { composeSnapshot } from '../lib/snapshot.mjs';
 import {
@@ -1974,11 +1979,320 @@ async function testAutoUpdater() {
   }
 }
 
+function testSinceLastResetUsageTracking() {
+  // 1) Model -> quota pool classification
+  assert.equal(classifyModelQuotaPool('gemini-4-neon-xhigh'), 'gemini');
+  assert.equal(classifyModelQuotaPool('MODEL_PLACEHOLDER_M532'), 'gemini');
+  assert.equal(classifyModelQuotaPool('Orchestrator (Hydrogen)'), 'gemini');
+  assert.equal(classifyModelQuotaPool('claude-opus-5-5'), 'non_gemini');
+  assert.equal(classifyModelQuotaPool('claude-sonnet-5-5'), 'non_gemini');
+  assert.equal(classifyModelQuotaPool('gpt-oss-120b'), 'non_gemini');
+  assert.equal(classifyModelQuotaPool('MODEL_PLACEHOLDER_M400'), 'non_gemini');
+  assert.equal(classifyModelQuotaPool(''), 'unknown');
+
+  // 2) Window anchor state machine (active, post_reset_pending_refresh, idle_full, stale_unknown, no_reset_anchor)
+  const nowSec = Math.floor(Date.parse('2026-11-30T10:00:00Z') / 1000);
+  const act5h = resolveQuotaWindowAnchor({
+    windowKind: '5h',
+    remainingPercent: 78,
+    resetsAtSec: nowSec + 3 * 3600,
+    nowSec
+  });
+  assert.equal(act5h.window_status, 'active');
+  assert.equal(act5h.window_start_at, nowSec - 2 * 3600);
+  assert.equal(act5h.query_start_at, nowSec - 2 * 3600 - 60);
+  assert.equal(act5h.quota_used_percent, 22);
+
+  const postReset5h = resolveQuotaWindowAnchor({
+    windowKind: '5h',
+    remainingPercent: 12,
+    resetsAtSec: nowSec - 1800, // passed 30m ago, no new callback yet
+    nowSec
+  });
+  assert.equal(postReset5h.window_status, 'post_reset_pending_refresh');
+  assert.equal(postReset5h.window_start_at, nowSec - 1800);
+  assert.equal(postReset5h.quota_used_percent, null, 'Expired previous-cycle remaining % must never masquerade as post-reset used %');
+
+  const stale5h = resolveQuotaWindowAnchor({
+    windowKind: '5h',
+    remainingPercent: 50,
+    resetsAtSec: nowSec - FIVE_HOUR_WINDOW_SEC - 60,
+    nowSec
+  });
+  assert.equal(stale5h.window_status, 'stale_unknown');
+  assert.equal(stale5h.window_start_at, null);
+
+  const idleFull = resolveQuotaWindowAnchor({
+    windowKind: '5h',
+    remainingPercent: 100,
+    resetsAtSec: null,
+    nowSec
+  });
+  assert.equal(idleFull.window_status, 'idle_full');
+  assert.equal(idleFull.quota_used_percent, 0);
+
+  const noAnchor = resolveQuotaWindowAnchor({
+    windowKind: 'weekly',
+    remainingPercent: 60,
+    resetsAtSec: null,
+    nowSec
+  });
+  assert.equal(noAnchor.window_status, 'no_reset_anchor');
+  assert.equal(noAnchor.quota_used_percent, 40);
+
+  // 3) End-to-end incremental minute slices, pool isolation, grace window, step_index dedup,
+  //    10d pruning, cli_only vs all scope isolation, and CLI status/json output.
+  const work = mkdtempSync(join(tmpdir(), 'agy-hud-since-reset-'));
+  const prevHome = process.env.AGY_HUD_HOME;
+  process.env.AGY_HUD_HOME = work;
+  try {
+    const paths = resolveHudPaths();
+    const nowMs = Date.now();
+    const curSec = Math.floor(nowMs / 1000);
+    const isoOffset = (deltaSec) => new Date((curSec + deltaSec) * 1000).toISOString();
+
+    const g5hResetSec = curSec + 3 * 3600; // started 2h ago (curSec - 7200)
+    const gWkResetSec = curSec + 4 * 86_400; // started 3d ago (curSec - 3d)
+    const ng5hResetSec = curSec + 4 * 3600; // started 1h ago (curSec - 3600)
+    const ngWkResetSec = curSec + 5 * 86_400; // started 2d ago (curSec - 2d)
+
+    // CLI session A: spans before weekly reset (>10d), inside weekly but before 5h,
+    // inside 5h (including a turn 35s before window_start covered by 60s start grace & RUNNING->DONE dedup)
+    const convCliA = '10000000-0000-4000-8000-000000000001';
+    const dirCliA = join(paths.cliBrainDir, convCliA, '.system_generated', 'logs');
+    mkdirSync(dirCliA, { recursive: true });
+    writeFileSync(
+      join(dirCliA, 'transcript.jsonl'),
+      [
+        // 12 days ago -> must be pruned out of bySlice (retention 10d)
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: isoOffset(-12 * 86_400),
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 90000,
+          cache_read_tokens: 10000,
+          output_tokens: 1000
+        }),
+        // 5 days ago -> inside 10d retention, but BEFORE 3d-old weekly reset
+        JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: isoOffset(-5 * 86_400),
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 50000,
+          cache_read_tokens: 50000,
+          output_tokens: 2000
+        }),
+        // 2 days ago -> INSIDE weekly reset (3d ago), BEFORE 5h reset (2h ago)
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: isoOffset(-2 * 86_400),
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 20000,
+          cache_read_tokens: 80000,
+          output_tokens: 1000
+        }),
+        // 2h + 35s ago -> first turn triggering 5h window (within 60s grace)
+        JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          status: 'RUNNING',
+          created_at: isoOffset(-7235),
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 5000,
+          cache_read_tokens: 5000,
+          output_tokens: 100
+        }),
+        // Same step_index=4 DONE -> must replace RUNNING in bySlice without double-counting
+        JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: isoOffset(-7230),
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 10000,
+          cache_read_tokens: 40000,
+          output_tokens: 500
+        }),
+        // 30m ago -> Claude (non_gemini pool) inside 1h-old 3P 5h window
+        JSON.stringify({
+          step_index: 5,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: isoOffset(-1800),
+          model: 'claude-sonnet-5-5',
+          input_tokens: 15000,
+          cache_read_tokens: 25000,
+          cache_write_tokens: 5000,
+          output_tokens: 800
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    // Desktop session B: Gemini turn 20m ago (must ONLY appear when scope=all)
+    const convDeskB = '20000000-0000-4000-8000-000000000002';
+    const dirDeskB = join(paths.desktopBrainDir, convDeskB, '.system_generated', 'logs');
+    mkdirSync(dirDeskB, { recursive: true });
+    writeFileSync(
+      join(dirDeskB, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: isoOffset(-1200),
+        model: 'gemini-4-argon-high',
+        input_tokens: 30000,
+        cache_read_tokens: 70000,
+        output_tokens: 2000
+      })}\n`,
+      'utf8'
+    );
+
+    const liveFacts = {
+      observed_at: curSec,
+      observed_at_ms: nowMs,
+      has_stdin_payload: true,
+      conversation_id: convCliA,
+      quotas: normalizeAgyQuotaMap({
+        'gemini-5h': { remaining_fraction: 0.78, resets_at: g5hResetSec },
+        'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec },
+        '3p-5h': { remaining_fraction: 0.90, resets_at: ng5hResetSec },
+        '3p-weekly': { remaining_fraction: 0.85, resets_at: ngWkResetSec }
+      })
+    };
+
+    const incCli = runIncrementalSync({ scope: 'cli_only', paths, now: new Date(nowMs) });
+    // Verify 12d-old record was NOT stored in bySlice
+    const cliFileState = incCli.sessionsById.get(convCliA);
+    assert.ok(cliFileState && cliFileState.bySlice);
+    const oldestAllowedMin = Math.floor(nowMs / 60_000) - Math.floor((10 * 86_400_000) / 60_000);
+    for (const key of Object.keys(cliFileState.bySlice)) {
+      const m = Number(key.split(':')[1]);
+      assert.ok(m >= oldestAllowedMin, `bySlice key ${key} must be within 10d retention`);
+    }
+
+    const { snapshot: snapCli } = composeSnapshot({
+      incrementalResult: incCli,
+      buildSessionFn: buildSessionMetricsFromIncremental,
+      liveFacts,
+      paths,
+      nowMs
+    });
+
+    // Gemini 5h (CLI only): only step 4 final DONE (10k + 40k + 500 = 50,500)
+    const g5h = snapCli.quotas.gemini.five_hour.since_reset;
+    assert.ok(g5h, 'Gemini 5h since_reset must be populated');
+    assert.equal(g5h.window_status, 'active');
+    assert.equal(g5h.quota_used_percent, 22);
+    assert.equal(g5h.tokens, 50500);
+    assert.equal(g5h.turns, 1);
+    assert.equal(g5h.sessions, 1);
+    assert.equal(g5h.cache_hit_percent, 80.0);
+
+    // Gemini weekly (CLI only): step 3 (101,000) + step 4 (50,500) = 151,500 (excludes 5d-old step 2 & Claude step 5)
+    const gWk = snapCli.quotas.gemini.weekly.since_reset;
+    assert.ok(gWk, 'Gemini weekly since_reset must be populated');
+    assert.equal(gWk.quota_used_percent, 36);
+    assert.equal(gWk.tokens, 151500);
+    assert.equal(gWk.turns, 2);
+
+    // Non-Gemini 5h & weekly (CLI only): only step 5 Claude (15k + 25k + 5k + 800 = 45,800)
+    const ng5h = snapCli.quotas.non_gemini.five_hour.since_reset;
+    assert.ok(ng5h, 'Non-Gemini 5h since_reset must be populated');
+    assert.equal(ng5h.quota_used_percent, 10);
+    assert.equal(ng5h.tokens, 45800);
+    assert.equal(ng5h.cache_write_tokens, 5000);
+    assert.equal(ng5h.turns, 1);
+    assert.equal(snapCli.quotas.non_gemini.weekly.since_reset.tokens, 45800);
+
+    // Summary must remain < 4KB and must NOT embed bloated since_reset objects
+    assert.ok(statSync(paths.summaryPath).size < 4096, 'statusline_summary.v1.json must stay < 4KB');
+    const persistedSummary = JSON.parse(readFileSync(paths.summaryPath, 'utf8'));
+    assert.equal(persistedSummary.pools[0].five_hour_since_reset, undefined, 'summary.pools must strip since_reset payload');
+
+    // Scope=all merges Desktop Gemini turn (+102,000 -> 5h = 152,500, weekly = 253,500, sessions = 2)
+    const incAll = runIncrementalSync({ scope: 'all', paths, now: new Date(nowMs) });
+    const aggAllG5h = aggregateUsageSince(incAll.state, {
+      scope: 'all',
+      poolId: 'gemini',
+      sinceMs: (g5hResetSec - FIVE_HOUR_WINDOW_SEC - 60) * 1000,
+      untilMs: nowMs + 60_000
+    });
+    assert.equal(aggAllG5h.tokens, 152500);
+    assert.equal(aggAllG5h.sessions, 2);
+
+    // CLI E2E: persist live quota via statusline, then check `agy-hud status` & temporary `--scope all`
+    const envCli = { ...process.env, AGY_HUD_HOME: work, AGY_HUD_NO_BG_SYNC: '1' };
+    execFileSync(process.execPath, [BIN_PATH, 'statusline', '--no-color'], {
+      env: envCli,
+      input: JSON.stringify({
+        conversation_id: convCliA,
+        terminal_width: 120,
+        context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.78, resets_at: g5hResetSec },
+          'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec },
+          '3p-5h': { remaining_fraction: 0.90, resets_at: ng5hResetSec },
+          '3p-weekly': { remaining_fraction: 0.85, resets_at: ngWkResetSec }
+        }
+      }),
+      encoding: 'utf8'
+    });
+
+    const statusOut = execFileSync(process.execPath, [BIN_PATH, 'status'], { env: envCli, encoding: 'utf8' });
+    assert.ok(statusOut.includes('5h 自上次重置') && statusOut.includes('已用额度 22%') && statusOut.includes('本机 CLI 51K tokens'), `CLI status must render 5h since-reset line:\n${statusOut}`);
+    assert.ok(statusOut.includes('周 自上次重置') && statusOut.includes('已用额度 36%') && statusOut.includes('本机 CLI 152K tokens'), `CLI status must render weekly since-reset line:\n${statusOut}`);
+    assert.ok(statusOut.includes('额度 [非 Gemini（Claude · GPT）]') && statusOut.includes('本机 CLI 46K tokens'), `CLI status must render non-Gemini since-reset lines:\n${statusOut}`);
+
+    // Temporary `--scope all` must merge Desktop session WITHOUT overwriting persisted cli_only snapshot
+    const allStatusJson = JSON.parse(execFileSync(process.execPath, [BIN_PATH, 'status', '--scope', 'all', '--json'], { env: envCli, encoding: 'utf8' }));
+    assert.equal(allStatusJson.rollups.scope, 'all');
+    assert.equal(allStatusJson.quotas.gemini.five_hour.since_reset.tokens, 152500);
+    assert.equal(allStatusJson.quotas.gemini.five_hour.since_reset.sessions, 2);
+    assert.equal(allStatusJson.quotas.gemini.weekly.since_reset.tokens, 253500);
+
+    const diskSnapAfterTemp = JSON.parse(readFileSync(paths.snapshotPath, 'utf8'));
+    assert.equal(diskSnapAfterTemp.rollups.scope, 'cli_only', 'Temporary --scope all must NOT clobber persisted cli_only snapshot');
+    assert.equal(diskSnapAfterTemp.quotas.gemini.five_hour.since_reset.tokens, 50500);
+
+    // Other-surface hint when official quota dropped >= 1% but local CLI tokens == 0
+    const { snapshot: snapOtherSurf } = composeSnapshot({
+      incrementalResult: incCli,
+      buildSessionFn: buildSessionMetricsFromIncremental,
+      liveFacts: {
+        ...liveFacts,
+        quotas: normalizeAgyQuotaMap({
+          'gemini-5h': { remaining_fraction: 0.80, resets_at: curSec + FIVE_HOUR_WINDOW_SEC - 10 }, // window started ~10s ago (0 local tokens)
+          'gemini-weekly': { remaining_fraction: 0.90, resets_at: curSec + WEEKLY_WINDOW_SEC - 10 }
+        })
+      },
+      paths,
+      nowMs,
+      persist: false
+    });
+    assert.equal(snapOtherSurf.quotas.gemini.five_hour.since_reset.tokens, 0);
+    assert.equal(snapOtherSurf.quotas.gemini.five_hour.since_reset.other_surface_suspected, true);
+
+    pass('Since-last-reset dual-pool usage tracking (5h/weekly anchors, minute slices, dedup, 10d pruning & non-clobbering --scope all)');
+  } finally {
+    if (prevHome === undefined) delete process.env.AGY_HUD_HOME;
+    else process.env.AGY_HUD_HOME = prevHome;
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testZeroCdpCompliance();
   testIncrementalJsonlAndRollup();
   testDualPoolQuotaAndLayeredStatusline();
   testDailyWeeklyQuotaTrackerAndReset();
+  testSinceLastResetUsageTracking();
   testThemeCliAndPrecedence();
   testCrossSessionSnapshotIsolation();
   await testAccurateSpeedTiming();

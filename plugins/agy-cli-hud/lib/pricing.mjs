@@ -129,6 +129,28 @@ export function normalizeModelId(raw) {
   return null;
 }
 
+/**
+ * Classifies a raw or normalized model identifier into its official quota pool:
+ * 'gemini' | 'non_gemini' | 'unknown'.
+ */
+export function classifyModelQuotaPool(rawModel) {
+  if (!rawModel || typeof rawModel !== 'string') return 'unknown';
+  const norm = normalizeModelId(rawModel);
+  if (norm) {
+    if (norm.startsWith('gemini-')) return 'gemini';
+    if (norm.startsWith('claude-') || norm.startsWith('gpt-')) return 'non_gemini';
+  }
+  const s = rawModel.trim().toLowerCase();
+  if (!s || s === 'none') return 'unknown';
+  if (/(?:^|[\s/_-])(claude|anthropic|sonnet|opus|haiku|gpt|openai|3p|third[-_]?party|non[-_]?gemini)(?:$|[^a-z0-9])/.test(s)) {
+    return 'non_gemini';
+  }
+  if (/(?:^|[\s/_-])(gemini|google)(?:$|[^a-z0-9])/.test(s) || /\borchestrator\s*[\s/_(-]*\b(?:carbon|argon|neon|hydrogen)\b/.test(s)) {
+    return 'gemini';
+  }
+  return 'unknown';
+}
+
 export function extractEffortFromModel(raw) {
   if (!raw || typeof raw !== 'string') return '';
   const m = raw.match(/(?:[-_\s(])(xhigh|high|medium|low|minimal|thinking|fast)\)?$/i);
