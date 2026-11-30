@@ -6,7 +6,7 @@
 import { existsSync } from 'node:fs';
 import { aggregateUsageSince } from './incremental.mjs';
 import { formatLocalDateKey, readJsonSafe, resolveHudPaths, writeJsonAtomic } from './paths.mjs';
-import { extractEffortFromModel, formatModelDisplay, normalizeModelId, resolvePlanMonthlyUsd } from './pricing.mjs';
+import { classifyModelQuotaPool, extractEffortFromModel, formatModelDisplay, normalizeModelId, resolvePlanMonthlyUsd } from './pricing.mjs';
 import {
   attachWeeklyDailyToPools,
   extractHostCacheObservations,
@@ -212,8 +212,14 @@ function compactPoolsForSummary(pools) {
       label: p.label,
       five_hour_remaining_percent: p.five_hour_remaining_percent ?? null,
       five_hour_resets_at: p.five_hour_resets_at ?? null,
+      five_hour_window_status: p.five_hour_window_status ?? null,
+      five_hour_since_tokens: p.five_hour_since_reset ? (p.five_hour_since_reset.tokens ?? 0) : null,
+      five_hour_since_cost: p.five_hour_since_reset ? (p.five_hour_since_reset.api_cost_usd ?? 0) : null,
       weekly_remaining_percent: p.weekly_remaining_percent ?? null,
       weekly_resets_at: p.weekly_resets_at ?? null,
+      weekly_window_status: p.weekly_window_status ?? null,
+      weekly_since_tokens: p.weekly_since_reset ? (p.weekly_since_reset.tokens ?? 0) : null,
+      weekly_since_cost: p.weekly_since_reset ? (p.weekly_since_reset.api_cost_usd ?? 0) : null,
       weekly_used_today_percent: p.weekly_used_today_percent ?? null,
       weekly_reset_count_today: p.weekly_reset_count_today ?? 0,
       weekly_pre_reset_used_percent: p.weekly_pre_reset_used_percent ?? 0,
@@ -547,6 +553,7 @@ export function composeSnapshot({
   };
 
   const topRuntime = Array.isArray(colab.runtimes) && colab.runtimes.length ? colab.runtimes[0] : null;
+  const resolvedModelPool = classifyModelQuotaPool(resolvedModelId || resolvedModelDisplay);
   const summary = {
     v: 1,
     updated_at: snapshot.updated_at,
@@ -555,6 +562,7 @@ export function composeSnapshot({
     color: cfg.color,
     theme: cfg.theme,
     session_id: activeSession.conversation_id,
+    model_pool: resolvedModelPool !== 'unknown' ? resolvedModelPool : null,
     ctx_pct: activeSession.context_used_percent,
     ctx_used: activeSession.context_used_tokens,
     ctx_size: activeSession.context_window_size,
@@ -622,6 +630,7 @@ export function composeSnapshot({
     for (const f of recentFiles) {
       const m = buildSessionFn(f);
       if (!m) continue;
+      const sessPool = classifyModelQuotaPool(m.model_id || m.model_display);
       const entry = {
         avg_cache: m.session_avg_cache_hit_percent,
         last_cache: m.last_turn_cache_hit_percent,
@@ -630,6 +639,7 @@ export function composeSnapshot({
         sess_cost: m.session_cost_usd,
         sess_saved: m.session_cache_saved_usd
       };
+      if (sessPool !== 'unknown') entry.model_pool = sessPool;
       sessionsMap[f.sessionId] = entry;
       summary.sessions = sessionsMap;
       if (Buffer.byteLength(JSON.stringify(summary), 'utf8') > 3800) {

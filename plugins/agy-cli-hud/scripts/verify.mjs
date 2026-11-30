@@ -2211,10 +2211,102 @@ function testSinceLastResetUsageTracking() {
     assert.equal(ng5h.turns, 1);
     assert.equal(snapCli.quotas.non_gemini.weekly.since_reset.tokens, 45800);
 
-    // Summary must remain < 4KB and must NOT embed bloated since_reset objects
+    // Summary must remain < 4KB, strip bloated since_reset objects, and carry compact statusline scalars
     assert.ok(statSync(paths.summaryPath).size < 4096, 'statusline_summary.v1.json must stay < 4KB');
     const persistedSummary = JSON.parse(readFileSync(paths.summaryPath, 'utf8'));
     assert.equal(persistedSummary.pools[0].five_hour_since_reset, undefined, 'summary.pools must strip since_reset payload');
+    assert.equal(persistedSummary.pools[0].five_hour_since_tokens, 50500);
+    assert.equal(persistedSummary.pools[0].weekly_since_tokens, 151500);
+    assert.equal(persistedSummary.pools[1].five_hour_since_tokens, 45800);
+    assert.equal(persistedSummary.pools[1].weekly_since_tokens, 45800);
+
+    // 3-line statusLine (Plan A): renders active pool's 5h & weekly since-reset on Line 2 right side
+    const slSummaryFor3L = { ...persistedSummary, today_tokens: 20_800_000, today_cost: 9.35, month_tokens: 4_100_000_000, month_cost: 2071 };
+    const slGeminiOut = stripAnsi(renderStatusLine({
+      conversation_id: convCliA,
+      terminal_width: 120,
+      model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' },
+      context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.78, resets_at: g5hResetSec },
+        'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec },
+        '3p-5h': { remaining_fraction: 0.90, resets_at: ng5hResetSec },
+        '3p-weekly': { remaining_fraction: 0.85, resets_at: ngWkResetSec }
+      }
+    }, slSummaryFor3L, { lines: 3, color: false, nowMs }));
+    const slGeminiRows = slGeminiOut.split('\n');
+    assert.equal(slGeminiRows.length, 3, `3-line Plan A must emit 3 rows:\n${slGeminiOut}`);
+    assert.ok(
+      slGeminiRows[1].includes('今日 20.8M ($9.35)') &&
+      slGeminiRows[1].includes('本月 4.10B ($2071)') &&
+      slGeminiRows[1].includes('G重置 5h 51K') &&
+      slGeminiRows[1].includes('周 152K'),
+      `3-line Line 2 must render Gemini since-reset summary:\n${slGeminiRows[1]}`
+    );
+    assert.ok(measureDisplayWidth(slGeminiRows[1]) <= 120);
+
+    // Switching current model to Claude/GPT automatically switches Line 2 to 非G重置
+    const slClaudeOut = stripAnsi(renderStatusLine({
+      conversation_id: convCliA,
+      terminal_width: 120,
+      model: { id: 'claude-opus-5-5-high', display_name: 'Claude Opus 5.5' },
+      context_window: { context_window_size: 200_000, used_percentage: 15 },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.78, resets_at: g5hResetSec },
+        'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec },
+        '3p-5h': { remaining_fraction: 0.90, resets_at: ng5hResetSec },
+        '3p-weekly': { remaining_fraction: 0.85, resets_at: ngWkResetSec }
+      }
+    }, slSummaryFor3L, { lines: 3, color: false, nowMs }));
+    const slClaudeRows = slClaudeOut.split('\n');
+    assert.ok(
+      slClaudeRows[1].includes('非G重置 5h 46K') && slClaudeRows[1].includes('周 46K'),
+      `3-line Line 2 must switch to 非G重置 for Claude sessions:\n${slClaudeRows[1]}`
+    );
+
+    // Width degradation guard across 110 / 76 / 60 columns (zero wrap)
+    for (const w of [110, 76, 60]) {
+      const slW = stripAnsi(renderStatusLine({
+        conversation_id: convCliA,
+        terminal_width: w,
+        model: { id: 'gemini-4-neon-xhigh' },
+        context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.78, resets_at: g5hResetSec },
+          'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec }
+        }
+      }, slSummaryFor3L, { lines: 3, color: false, nowMs }));
+      for (const r of slW.split('\n')) {
+        assert.ok(measureDisplayWidth(r) <= w, `3-line row exceeded width ${w} (${measureDisplayWidth(r)}): ${r}`);
+      }
+    }
+
+    // Cycle-mismatch & expired-window guards: live 5h reset jump suppresses stale 5h while keeping matching weekly
+    const slCycleShiftOut = stripAnsi(renderStatusLine({
+      conversation_id: convCliA,
+      terminal_width: 120,
+      model: { id: 'gemini-4-neon-xhigh' },
+      context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.99, resets_at: g5hResetSec + FIVE_HOUR_WINDOW_SEC },
+        'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec }
+      }
+    }, slSummaryFor3L, { lines: 3, color: false, nowMs }));
+    const slShiftL2 = slCycleShiftOut.split('\n')[1];
+    assert.ok(!slShiftL2.includes('5h 51K') && slShiftL2.includes('G重置 周 152K'), `Shifted 5h cycle must drop stale 5h while keeping weekly:\n${slShiftL2}`);
+
+    const slExpiredOut = stripAnsi(renderStatusLine({
+      conversation_id: convCliA,
+      terminal_width: 120,
+      model: { id: 'gemini-4-neon-xhigh' },
+      context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.78, resets_at: g5hResetSec },
+        'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec }
+      }
+    }, slSummaryFor3L, { lines: 3, color: false, nowMs: (g5hResetSec + 60) * 1000 }));
+    const slExpiredL2 = slExpiredOut.split('\n')[1];
+    assert.ok(!slExpiredL2.includes('5h 51K') && slExpiredL2.includes('G重置 周 152K'), `Expired 5h cycle must drop stale 5h:\n${slExpiredL2}`);
 
     // Scope=all merges Desktop Gemini turn (+102,000 -> 5h = 152,500, weekly = 253,500, sessions = 2)
     const incAll = runIncrementalSync({ scope: 'all', paths, now: new Date(nowMs) });
@@ -2260,6 +2352,26 @@ function testSinceLastResetUsageTracking() {
     const diskSnapAfterTemp = JSON.parse(readFileSync(paths.snapshotPath, 'utf8'));
     assert.equal(diskSnapAfterTemp.rollups.scope, 'cli_only', 'Temporary --scope all must NOT clobber persisted cli_only snapshot');
     assert.equal(diskSnapAfterTemp.quotas.gemini.five_hour.since_reset.tokens, 50500);
+
+    // Exact 1-decimal percentage consistency (59.5% remaining -> 40.5% used, not rounded 41%)
+    execFileSync(process.execPath, [BIN_PATH, 'statusline', '--no-color'], {
+      env: envCli,
+      input: JSON.stringify({
+        conversation_id: convCliA,
+        terminal_width: 120,
+        context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.99, resets_at: g5hResetSec },
+          'gemini-weekly': { remaining_fraction: 0.595, resets_at: gWkResetSec }
+        }
+      }),
+      encoding: 'utf8'
+    });
+    const statusFracOut = execFileSync(process.execPath, [BIN_PATH, 'status'], { env: envCli, encoding: 'utf8' });
+    assert.ok(
+      statusFracOut.includes('周 剩余 59.5%') && statusFracOut.includes('已用额度 40.5%'),
+      `status must keep 1-decimal consistency between remaining & used %:\n${statusFracOut}`
+    );
 
     // Other-surface hint when official quota dropped >= 1% but local CLI tokens == 0
     const { snapshot: snapOtherSurf } = composeSnapshot({

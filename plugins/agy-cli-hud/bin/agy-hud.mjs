@@ -391,6 +391,13 @@ function formatLocalMonthDayHm(epochSec) {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
+function formatExactPercent1(v) {
+  const num = Number(v);
+  if (!Number.isFinite(num) || num < 0) return null;
+  const rounded = Number(num.toFixed(1));
+  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
+}
+
 function formatSinceResetSubline(winLabel, winStatus, sr, scope, nowSec) {
   const scopeLabel = scope === 'all' ? '本机 CLI+Desktop' : '本机 CLI';
   if (winStatus === 'idle_full') {
@@ -415,7 +422,7 @@ function formatSinceResetSubline(winLabel, winStatus, sr, scope, nowSec) {
   const timeTag = timeBits.length ? ` (${timeBits.join(' · ')})` : '';
 
   const quotaPart = sr.quota_used_percent != null
-    ? `已用额度 ${formatWeeklyUsedPercent(sr.quota_used_percent) || `${sr.quota_used_percent}%`} | `
+    ? `已用额度 ${formatExactPercent1(sr.quota_used_percent) || `${sr.quota_used_percent}%`} | `
     : '';
   const localDetails = [];
   if (sr.turns > 0) localDetails.push(`${sr.turns} 轮`);

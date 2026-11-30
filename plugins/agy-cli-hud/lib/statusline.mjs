@@ -9,9 +9,11 @@ import { formatLocalDateKey, resolveHudPaths, writeJsonAtomic } from './paths.mj
 import {
   attachWeeklyDailyToPools,
   extractTodayWeeklyUsageMap,
+  FIVE_HOUR_WINDOW_SEC,
   formatResetCountdown,
   normalizeAgyQuotaMap,
-  updateWeeklyQuotaLedger
+  updateWeeklyQuotaLedger,
+  WEEKLY_WINDOW_SEC
 } from './quota.mjs';
 import { detectColorDepth, resolveStatuslineColors, resolveThemeName } from './themes.mjs';
 
@@ -160,6 +162,126 @@ function seedLedgerFromSummary(summary, todayKey, nowMs) {
   return Object.keys(pools).length ? { version: 1, updated_at_ms: nowMs - 1, pools } : null;
 }
 
+function detectModelPoolFast(rawModel) {
+  if (!rawModel || typeof rawModel !== 'string') return null;
+  const s = rawModel.trim().toLowerCase();
+  if (!s || s === 'none') return null;
+  if (
+    /^model_placeholder_m40[0-5]$/.test(s) ||
+    /^model_openai_/.test(s) ||
+    /(?:^|[\s/_-])(claude|anthropic|sonnet|opus|haiku|gpt|openai|3p|third[-_]?party|non[-_]?gemini)(?:$|[^a-z0-9])/.test(s)
+  ) {
+    return 'non_gemini';
+  }
+  if (
+    /^model_placeholder_m(?:318|319|320|322|417|418|419|427|437|438|525|526|527|528|532|533|534|535|537|667|681)$/.test(s) ||
+    /(?:^|[\s/_-])(gemini|google)(?:$|[^a-z0-9])/.test(s) ||
+    /(?:^|[\s/_-])(?:4[-_\s]*(?:carbon|argon|neon|hydrogen)|3[._-](?:8[-_\s]*flash|5[-_\s]*flash[-_\s]*lite|1[-_\s]*pro)|2[._-]5[-_\s]*pro)(?:$|[^a-z0-9])/.test(s) ||
+    /\borchestrator\s*[\s/_(-]*\b(?:carbon|argon|neon|hydrogen)\b/.test(s)
+  ) {
+    return 'gemini';
+  }
+  return null;
+}
+
+function resolveWindowSinceResetView({
+  liveRem,
+  liveReset,
+  sumStatus,
+  sumReset,
+  sumTok,
+  sumCost,
+  thresholdSec,
+  windowSec,
+  nowSec,
+  fromLiveQuota,
+  hasSinceResetSchema
+}) {
+  if (hasSinceResetSchema && liveReset == null && liveRem != null && Number(liveRem) >= 99.9) {
+    return { window_status: 'idle_full', tokens: 0, cost: 0 };
+  }
+  if (sumTok == null || !Number.isFinite(Number(sumTok))) {
+    return { window_status: null, tokens: null, cost: null };
+  }
+  if (liveReset != null) {
+    if (liveReset <= nowSec) {
+      if (sumStatus !== 'post_reset_pending_refresh' || (nowSec - liveReset) >= windowSec) {
+        return { window_status: null, tokens: null, cost: null };
+      }
+    }
+    if (fromLiveQuota) {
+      if (sumReset == null || Math.abs(liveReset - sumReset) >= thresholdSec) {
+        return { window_status: null, tokens: null, cost: null };
+      }
+    }
+  } else if (fromLiveQuota && sumStatus !== 'idle_full') {
+    return { window_status: null, tokens: null, cost: null };
+  }
+  return {
+    window_status: sumStatus ?? null,
+    tokens: Math.max(0, Number(sumTok)),
+    cost: Math.max(0, Number(sumCost || 0))
+  };
+}
+
+function attachSummarySinceResetToPools(pools, summaryPools, nowSec, { fromLiveQuota = false } = {}) {
+  if (!Array.isArray(pools) || !pools.length) return [];
+  const sumArr = Array.isArray(summaryPools) ? summaryPools : [];
+  const sumById = new Map();
+  let hasSinceResetSchema = false;
+  for (const sp of sumArr) {
+    if (!sp || !sp.id) continue;
+    sumById.set(sp.id, sp);
+    if (
+      sp.five_hour_window_status !== undefined ||
+      sp.weekly_window_status !== undefined ||
+      sp.five_hour_since_tokens !== undefined ||
+      sp.weekly_since_tokens !== undefined
+    ) {
+      hasSinceResetSchema = true;
+    }
+  }
+  return pools.map((p) => {
+    if (!p || !p.id) return p;
+    const sp = sumById.get(p.id) || null;
+    const f5 = resolveWindowSinceResetView({
+      liveRem: p.five_hour_remaining_percent,
+      liveReset: p.five_hour_resets_at,
+      sumStatus: sp?.five_hour_window_status,
+      sumReset: sp?.five_hour_resets_at,
+      sumTok: sp?.five_hour_since_tokens,
+      sumCost: sp?.five_hour_since_cost,
+      thresholdSec: 1800,
+      windowSec: FIVE_HOUR_WINDOW_SEC,
+      nowSec,
+      fromLiveQuota,
+      hasSinceResetSchema
+    });
+    const fw = resolveWindowSinceResetView({
+      liveRem: p.weekly_remaining_percent,
+      liveReset: p.weekly_resets_at,
+      sumStatus: sp?.weekly_window_status,
+      sumReset: sp?.weekly_resets_at,
+      sumTok: sp?.weekly_since_tokens,
+      sumCost: sp?.weekly_since_cost,
+      thresholdSec: 3600,
+      windowSec: WEEKLY_WINDOW_SEC,
+      nowSec,
+      fromLiveQuota,
+      hasSinceResetSchema
+    });
+    return {
+      ...p,
+      five_hour_window_status: f5.window_status,
+      five_hour_since_tokens: f5.tokens,
+      five_hour_since_cost: f5.cost,
+      weekly_window_status: fw.window_status,
+      weekly_since_tokens: fw.tokens,
+      weekly_since_cost: fw.cost
+    };
+  });
+}
+
 function resolveLiveView(stdinPayload, summary, { nowMs = Date.now(), quotaLedger = null } = {}) {
   const s = summary && typeof summary === 'object' ? summary : {};
   const payload = stdinPayload && typeof stdinPayload === 'object' ? stdinPayload : null;
@@ -210,6 +332,7 @@ function resolveLiveView(stdinPayload, summary, { nowMs = Date.now(), quotaLedge
   const sessSaved = matched ? (matched.sess_saved || 0) : 0;
   const tps = matched ? (matched.tps ?? null) : null;
 
+  const nowSec = Math.floor(nowMs / 1000);
   const todayKey = formatLocalDateKey(nowMs);
   const livePools = payload?.quota && typeof payload.quota === 'object'
     ? normalizeAgyQuotaMap(payload.quota, { nowMs }).pools
@@ -218,14 +341,20 @@ function resolveLiveView(stdinPayload, summary, { nowMs = Date.now(), quotaLedge
   if (livePools.length) {
     const baseLedger = quotaLedger || seedLedgerFromSummary(s, todayKey, nowMs);
     const projected = updateWeeklyQuotaLedger(baseLedger, livePools, { nowMs });
-    pools = attachWeeklyDailyToPools(livePools, projected.byPool);
+    pools = attachSummarySinceResetToPools(
+      attachWeeklyDailyToPools(livePools, projected.byPool),
+      s.pools,
+      nowSec,
+      { fromLiveQuota: true }
+    );
   } else {
     const rawSummaryPools = Array.isArray(s.pools) ? s.pools : [];
     const ledgerByPool = extractTodayWeeklyUsageMap(quotaLedger, todayKey);
+    let basePools;
     if (Object.keys(ledgerByPool).length > 0) {
-      pools = attachWeeklyDailyToPools(rawSummaryPools, ledgerByPool);
+      basePools = attachWeeklyDailyToPools(rawSummaryPools, ledgerByPool);
     } else if (s.quota_day && s.quota_day !== todayKey) {
-      pools = rawSummaryPools.map((p) => ({
+      basePools = rawSummaryPools.map((p) => ({
         ...p,
         weekly_used_today_percent: null,
         weekly_reset_count_today: 0,
@@ -236,9 +365,14 @@ function resolveLiveView(stdinPayload, summary, { nowMs = Date.now(), quotaLedge
         weekly_unobserved_gap_percent: 0
       }));
     } else {
-      pools = rawSummaryPools;
+      basePools = rawSummaryPools;
     }
+    pools = attachSummarySinceResetToPools(basePools, rawSummaryPools, nowSec, { fromLiveQuota: false });
   }
+
+  const modelObj = payload?.model && typeof payload.model === 'object' ? payload.model : null;
+  const livePoolId = detectModelPoolFast(modelObj?.id) || detectModelPoolFast(modelObj?.display_name);
+  const activePoolId = livePoolId || matched?.model_pool || s.model_pool || null;
 
   const width = Number(payload?.terminal_width) > 0
     ? Number(payload.terminal_width)
@@ -259,6 +393,7 @@ function resolveLiveView(stdinPayload, summary, { nowMs = Date.now(), quotaLedge
     todayCost: s.today_cost || 0,
     monthTokens: s.month_tokens || 0,
     monthCost: s.month_cost || 0,
+    activePoolId,
     pools,
     colab: s.colab || null
   };
@@ -390,6 +525,30 @@ function formatTodaySeg(tokens, cost, C, { showCost = true } = {}) {
 
 function formatMonthSeg(tokens, cost, C) {
   return paint(`本月 ${formatTokensCompact(tokens)} (${formatUsdCompact(cost)})`, C.total);
+}
+
+function formatSinceResetSeg(pool, C, { showCost = true, includeWeekly = true } = {}) {
+  if (!pool) return '';
+  const prefix = pool.id === 'gemini' ? 'G重置' : '非G重置';
+  const parts = [];
+  if (pool.five_hour_since_tokens != null && Number.isFinite(Number(pool.five_hour_since_tokens))) {
+    const tok = Math.max(0, Number(pool.five_hour_since_tokens));
+    const cost = Math.max(0, Number(pool.five_hour_since_cost || 0));
+    const txt = showCost && cost > 0
+      ? `5h ${formatTokensCompact(tok)} (${formatUsdCompact(cost)})`
+      : `5h ${formatTokensCompact(tok)}`;
+    parts.push(paint(txt, C.total));
+  }
+  if (includeWeekly && pool.weekly_since_tokens != null && Number.isFinite(Number(pool.weekly_since_tokens))) {
+    const tok = Math.max(0, Number(pool.weekly_since_tokens));
+    const cost = Math.max(0, Number(pool.weekly_since_cost || 0));
+    const txt = showCost && cost > 0
+      ? `周 ${formatTokensCompact(tok)} (${formatUsdCompact(cost)})`
+      : `周 ${formatTokensCompact(tok)}`;
+    parts.push(paint(txt, C.total));
+  }
+  if (!parts.length) return '';
+  return `${paint(prefix, C.quota)} ${parts.join(paint(' · ', C.muted))}`;
 }
 
 function formatSessionCostSeg(sessCost, C, { labeled = true, saved = 0 } = {}) {
@@ -573,21 +732,36 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
           ], maxW);
       if (l3) out.push(l3);
     } else {
+      const activePool = (view.activePoolId && view.pools.find((p) => p.id === view.activePoolId)) || gPool || ngPool || null;
+      const buildUsageLine = ({ includeMonth = true, resetMode = 'none' } = {}) => {
+        const leftBits = [];
+        if (hasToday) leftBits.push(formatTodaySeg(view.todayTokens, view.todayCost, C));
+        if (includeMonth && hasMonth) leftBits.push(formatMonthSeg(view.monthTokens, view.monthCost, C));
+        const left = leftBits.join(sep);
+        let right = '';
+        if (resetMode === 'full') {
+          right = formatSinceResetSeg(activePool, C, { showCost: true, includeWeekly: true });
+        } else if (resetMode === 'compact') {
+          right = formatSinceResetSeg(activePool, C, { showCost: false, includeWeekly: true });
+        } else if (resetMode === '5h_only') {
+          right = formatSinceResetSeg(activePool, C, { showCost: false, includeWeekly: false });
+        }
+        if (left && right) return `${left}${pipe}${right}`;
+        return left || right;
+      };
       const usageRow = tierMode === 'narrow'
         ? (hasToday
             ? pickFittingLine([
                 () => formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: true }),
                 () => formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: false })
               ], maxW)
-            : '')
+            : formatSinceResetSeg(activePool, C, { showCost: false, includeWeekly: false }))
         : pickFittingLine([
-            () => {
-              const bits = [];
-              if (hasToday) bits.push(formatTodaySeg(view.todayTokens, view.todayCost, C));
-              if (hasMonth) bits.push(formatMonthSeg(view.monthTokens, view.monthCost, C));
-              return bits.join(sep);
-            },
-            () => (hasToday ? formatTodaySeg(view.todayTokens, view.todayCost, C) : '')
+            () => buildUsageLine({ includeMonth: true, resetMode: 'full' }),
+            () => buildUsageLine({ includeMonth: true, resetMode: 'compact' }),
+            () => buildUsageLine({ includeMonth: true, resetMode: '5h_only' }),
+            () => buildUsageLine({ includeMonth: true, resetMode: 'none' }),
+            () => buildUsageLine({ includeMonth: false, resetMode: 'none' })
           ], maxW);
       if (usageRow) out.push(usageRow);
       if (quotaRow) out.push(quotaRow);
