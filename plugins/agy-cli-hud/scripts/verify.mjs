@@ -2058,7 +2058,7 @@ function testSinceLastResetUsageTracking() {
 
     // CLI session A: spans before weekly reset (>10d), inside weekly but before 5h,
     // inside 5h (including a turn 35s before window_start covered by 60s start grace & RUNNING->DONE dedup)
-    const convCliA = '10000000-0000-4000-8000-000000000001';
+    const convCliA = '00000000-0000-4000-8000-000000000101';
     const dirCliA = join(paths.cliBrainDir, convCliA, '.system_generated', 'logs');
     mkdirSync(dirCliA, { recursive: true });
     writeFileSync(
@@ -2136,7 +2136,7 @@ function testSinceLastResetUsageTracking() {
     );
 
     // Desktop session B: Gemini turn 20m ago (must ONLY appear when scope=all)
-    const convDeskB = '20000000-0000-4000-8000-000000000002';
+    const convDeskB = '00000000-0000-4000-8000-000000000102';
     const dirDeskB = join(paths.desktopBrainDir, convDeskB, '.system_generated', 'logs');
     mkdirSync(dirDeskB, { recursive: true });
     writeFileSync(

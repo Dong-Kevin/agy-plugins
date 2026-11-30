@@ -1,6 +1,6 @@
 # agy-plugins ROADMAP
 
-更新时间：2026-11-30 10:19（Asia/Shanghai）。
+更新时间：2026-11-30 10:38（Asia/Shanghai）。
 
 ## 本次交付目标
 
@@ -25,7 +25,7 @@
 
 - **插件单测（2026-11-30 10:17）**：`node plugins/agy-cli-hud/scripts/verify.mjs` -- 13/13 全部通过（含方案 A 3 行底栏双池自动切换、宽度防折行、跨重置防脏读与 1 位小数百分比对齐回归）。
 - **三插件打包（2026-11-30 10:17）**：`node scripts/package-all.mjs` -- 构建通过（`agy-cli-hud-v0.1.0.zip` `84.0 KB` / 20 文件、`agy-finder-v0.3.0.zip` `123.6 KB`、`context-viewer-v1.10.0.zip` `346.2 KB`）。
-- **全仓门禁（2026-11-30 00:19）**：`node scripts/verify.mjs --strict-git-identity` -- 仓库结构/语法与清单校验通过，隐私扫描因工作区既有未追踪文件 `.smart-search/activity.sqlite3`（`2026-11-29 17:36` 生成）命中个人主目录路径规则而中断（待清理或忽略后重跑）。
+- **全仓门禁（2026-11-30 10:37）**：`node scripts/verify.mjs --strict-git-identity` -- 全部通过（含结构/语法、清单规范、全仓隐私与 PNG/Git noreply 身份门禁、三插件全套回归、统一安装器与跨插件守护校验）。
 - **Codex 审查（2026-11-30 10:19）**：`agy-codex review --mode diff --paths plugins/agy-cli-hud`（`gpt-6.1-sol high`）第 1 轮直接 `approve`（无 P0/P1 缺陷）。
 
 ## 关键入口
