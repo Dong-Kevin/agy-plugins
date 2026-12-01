@@ -37,16 +37,40 @@ if ($Uninstall) {
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
+const { execFileSync } = require("node:child_process");
 const dataDir = process.env.AGY_HUD_DATA_DIR || path.join(os.homedir(), ".gemini", "antigravity-cli", "cache", "agy-cli-hud");
 const sniperPath = path.join(dataDir, "colab", "sniper_state.v1.json");
 if (!fs.existsSync(sniperPath)) process.exit(0);
+function isLegacyWorker(name, cmdline) {
+  if (!/^node(\.exe)?$/i.test(String(name || "").trim())) return false;
+  const cmd = String(cmdline || "");
+  return /\bagy-hud\b/.test(cmd) && /\bcolab\b/.test(cmd) && /\bsnipe\b/.test(cmd) && /--worker\b/.test(cmd);
+}
+function inspectWindowsProcess(pid) {
+  const psScript = `$p = $null; try { $p = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction SilentlyContinue } catch {}; if (-not $p) { try { $p = Get-WmiObject Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction SilentlyContinue } catch {} }; if ($p) { @{ Name = [string]$p.Name; CommandLine = [string]$p.CommandLine } | ConvertTo-Json -Compress }`;
+  try {
+    const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psScript], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3000,
+      windowsHide: true
+    }).trim();
+    return out ? JSON.parse(out) : null;
+  } catch {
+    return null;
+  }
+}
 try {
   const st = JSON.parse(fs.readFileSync(sniperPath, "utf8"));
   const pid = Number(st && st.pid);
-  if (st && st.active && Number.isInteger(pid) && pid > 1) {
-    try { process.kill(pid, "SIGTERM"); } catch {}
+  if (st && st.active && Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+    const proc = inspectWindowsProcess(pid);
+    if (proc && isLegacyWorker(proc.Name, proc.CommandLine)) {
+      try { process.kill(pid, "SIGTERM"); } catch {}
+    }
   }
 } catch {}
+try { fs.unlinkSync(sniperPath); } catch {}
 '@
     try { & node -e $VerifyJs } catch {}
   }

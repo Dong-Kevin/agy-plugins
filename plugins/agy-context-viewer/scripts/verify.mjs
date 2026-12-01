@@ -11029,6 +11029,28 @@ async function verifyAutoUpdater(cvHtmlSource, cvAppSource) {
     );
     serveBadSha = false;
 
+    // 5b. Mid-install write failure must NOT bump plugin.json version and must roll back earlier files
+    const cvMainPath = join(targetInstallDir, 'sidecars', 'dashboard', 'main.mjs');
+    const cvNewFeaturePath = join(targetInstallDir, 'sidecars', 'dashboard', 'new_feature.mjs');
+    const cvSavedMain = readFileSync(cvMainPath);
+    rmSync(cvMainPath, { force: true });
+    mkdirSync(cvMainPath);
+    const midFailRes = await performSelfUpdate();
+    assert(
+      midFailRes.ok === false,
+      `main.mjs 写入受阻时应返回失败：${JSON.stringify(midFailRes)}`
+    );
+    assert(
+      JSON.parse(readFileSync(join(targetInstallDir, 'plugin.json'), 'utf-8')).version === '1.9.0',
+      '更新中途失败绝不能提前发布新版 plugin.json 版本号'
+    );
+    assert(
+      !existsSync(cvNewFeaturePath),
+      '更新中途失败必须回滚已写入的新增文件'
+    );
+    rmSync(cvMainPath, { recursive: true, force: true });
+    writeFileSync(cvMainPath, cvSavedMain);
+
     // 6. Full valid self-update & atomic replacement
     const updRes = await performSelfUpdate();
     assert(

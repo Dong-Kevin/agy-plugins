@@ -78,9 +78,19 @@ export function importClientSecretFile(filePath, paths = resolveHudPaths()) {
   return saveColabConfig(parsed, paths);
 }
 
+function colabLogoutStatePath(paths) {
+  return join(paths.colabDir, 'logout_state.v1.json');
+}
+
+function isLegacyTokenFallbackDisabled(paths) {
+  const st = readJsonSafe(colabLogoutStatePath(paths), null);
+  return Boolean(st && st.legacy_fallback_disabled === true);
+}
+
 export function loadColabToken(paths = resolveHudPaths()) {
   const own = readJsonSafe(paths.colabTokenPath, null);
   if (own && own.access_token) return own;
+  if (isLegacyTokenFallbackDisabled(paths)) return null;
   const legacy = readJsonSafe(join(paths.legacyColabDataDir, 'token.json'), null);
   if (legacy && legacy.access_token) return legacy;
   return null;
@@ -88,6 +98,10 @@ export function loadColabToken(paths = resolveHudPaths()) {
 
 export function saveColabToken(tokenObj, paths = resolveHudPaths()) {
   writeJsonAtomic(paths.colabTokenPath, tokenObj, { mode: 0o600, pretty: true });
+  try {
+    const logoutPath = colabLogoutStatePath(paths);
+    if (existsSync(logoutPath)) unlinkSync(logoutPath);
+  } catch {}
 }
 
 export function clearColabToken(paths = resolveHudPaths()) {
@@ -97,6 +111,11 @@ export function clearColabToken(paths = resolveHudPaths()) {
   try {
     if (existsSync(paths.colabCachePath)) unlinkSync(paths.colabCachePath);
   } catch {}
+  writeJsonAtomic(
+    colabLogoutStatePath(paths),
+    { legacy_fallback_disabled: true, logged_out_at: Date.now() },
+    { mode: 0o600, pretty: false }
+  );
 }
 
 function base64Url(buf) {

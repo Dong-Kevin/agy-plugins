@@ -533,14 +533,51 @@ function resolveZipPluginRootPrefix(files) {
   return null;
 }
 
-function writeFileAtomic(targetPath, data, executable = false) {
+function writeFileAtomic(targetPath, data, executable = false, mode = null) {
   mkdirSync(dirname(targetPath), { recursive: true });
-  const tmpPath = `${targetPath}.upd.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpPath, data);
-  if (process.platform !== 'win32' && executable) {
-    try { chmodSync(tmpPath, 0o755); } catch {}
+  const tmpPath = `${targetPath}.upd.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 6)}.tmp`;
+  try {
+    writeFileSync(tmpPath, data);
+    if (process.platform !== 'win32') {
+      if (Number.isInteger(mode) && mode > 0) {
+        try { chmodSync(tmpPath, mode); } catch {}
+      } else if (executable) {
+        try { chmodSync(tmpPath, 0o755); } catch {}
+      }
+    }
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw err;
   }
-  renameSync(tmpPath, targetPath);
+}
+
+function captureRollbackEntry(dest) {
+  if (existsSync(dest)) {
+    const st = lstatSync(dest);
+    if (st.isFile()) {
+      return {
+        dest,
+        existed: true,
+        data: readFileSync(dest),
+        mode: st.mode & 0o777
+      };
+    }
+  }
+  return { dest, existed: false, data: null, mode: null };
+}
+
+function rollbackAppliedFiles(backups) {
+  for (let i = backups.length - 1; i >= 0; i--) {
+    const entry = backups[i];
+    try {
+      if (entry.existed) {
+        writeFileAtomic(entry.dest, entry.data, Boolean(entry.mode & 0o111), entry.mode);
+      } else if (existsSync(entry.dest)) {
+        unlinkSync(entry.dest);
+      }
+    } catch {}
+  }
 }
 
 function buildApiUrls(repoSlug) {
@@ -860,6 +897,7 @@ export async function performSelfUpdate({ force = false, paths = resolveHudPaths
     mkdirSync(targetDir, { recursive: true });
     let deferredBin = null;
     let deferredManifest = null;
+    const regularItems = [];
 
     for (const item of stageFiles) {
       if (item.rel === 'plugin.json') {
@@ -870,19 +908,30 @@ export async function performSelfUpdate({ force = false, paths = resolveHudPaths
         deferredBin = item;
         continue;
       }
-      const dest = resolve(targetDir, item.rel);
-      const destCheck = relative(targetDir, dest);
-      if (destCheck.startsWith('..') || isAbsolute(destCheck)) {
-        throw new Error(`目标安装路径越界：${item.rel}`);
-      }
-      writeFileAtomic(dest, readFileSync(item.absStage), item.executable);
+      regularItems.push(item);
     }
 
-    if (deferredBin) {
-      writeFileAtomic(resolve(targetDir, deferredBin.rel), readFileSync(deferredBin.absStage), true);
-    }
-    if (deferredManifest) {
-      writeFileAtomic(resolve(targetDir, deferredManifest.rel), readFileSync(deferredManifest.absStage), false);
+    const orderedItems = [
+      ...regularItems,
+      ...(deferredBin ? [{ ...deferredBin, executable: true }] : []),
+      ...(deferredManifest ? [{ ...deferredManifest, executable: false }] : [])
+    ];
+
+    const appliedBackups = [];
+    try {
+      for (const item of orderedItems) {
+        const dest = resolve(targetDir, item.rel);
+        const destCheck = relative(targetDir, dest);
+        if (destCheck.startsWith('..') || isAbsolute(destCheck)) {
+          throw new Error(`目标安装路径越界：${item.rel}`);
+        }
+        const backup = captureRollbackEntry(dest);
+        writeFileAtomic(dest, readFileSync(item.absStage), item.executable);
+        appliedBackups.push(backup);
+      }
+    } catch (installErr) {
+      rollbackAppliedFiles(appliedBackups);
+      throw installErr;
     }
 
     syncPosixCliLinkIfManaged(targetDir);

@@ -439,48 +439,86 @@ export function scanTranscriptFileIncremental(filePath, prevState, { sessionId, 
   if (!state || typeof state !== 'object' || st.size < Number(state.offset || 0)) {
     state = emptyFileState(sessionId, source);
   }
-  if (state.size === st.size && Math.abs(state.mtimeMs - st.mtimeMs) < 1 && state.offset === st.size) {
+  const hasLegacyPartial = typeof state.partial === 'string' && state.partial.length > 0;
+  if (
+    state.size === st.size &&
+    Math.abs(state.mtimeMs - st.mtimeMs) < 1 &&
+    (state.offset === st.size || (!hasLegacyPartial && st.size > 0))
+  ) {
     return { state, changed: false };
   }
 
+  const MAX_LINE_BYTES = 16 * 1024 * 1024;
   const fd = openSync(filePath, 'r');
   try {
-    let pos = Number(state.offset || 0);
-    let carry = String(state.partial || '');
-    const buf = Buffer.allocUnsafe(Math.min(Math.max(st.size - pos, 4096), MAX_CHUNK_BYTES));
+    const initialOffset = Number(state.offset || 0);
+    let readPos = initialOffset;
+    let lineStartOffset = initialOffset;
+    let carryBuf = hasLegacyPartial ? Buffer.from(state.partial, 'utf8') : Buffer.alloc(0);
+    let legacyCarryActive = hasLegacyPartial;
+    let oversizedLine = false;
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(st.size - readPos, 4096), MAX_CHUNK_BYTES));
 
-    while (pos < st.size) {
-      const toRead = Math.min(buf.length, st.size - pos);
-      const bytesRead = readSync(fd, buf, 0, toRead, pos);
+    while (readPos < st.size) {
+      const toRead = Math.min(buf.length, st.size - readPos);
+      const bytesRead = readSync(fd, buf, 0, toRead, readPos);
       if (bytesRead <= 0) break;
-      pos += bytesRead;
 
-      const chunk = carry + buf.subarray(0, bytesRead).toString('utf8');
-      const lines = chunk.split('\n');
-      carry = lines.pop() ?? '';
+      const chunkBuf = buf.subarray(0, bytesRead);
+      let sliceStart = 0;
+      while (sliceStart < chunkBuf.length) {
+        const nlIdx = chunkBuf.indexOf(0x0a, sliceStart);
+        if (nlIdx === -1) break;
 
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line[0] !== '{') continue;
-        let rec;
-        try {
-          rec = JSON.parse(line);
-        } catch {
-          continue;
+        if (!oversizedLine) {
+          const seg = chunkBuf.subarray(sliceStart, nlIdx);
+          if (carryBuf.length + seg.length <= MAX_LINE_BYTES) {
+            const lineBuf = carryBuf.length > 0 ? Buffer.concat([carryBuf, seg]) : seg;
+            const line = lineBuf.toString('utf8').trim();
+            if (line && line[0] === '{') {
+              try {
+                const rec = JSON.parse(line);
+                processTranscriptRecord(state, rec, st.mtimeMs, cutoffMinBucket);
+              } catch {}
+            }
+          }
         }
-        processTranscriptRecord(state, rec, st.mtimeMs, cutoffMinBucket);
+
+        carryBuf = Buffer.alloc(0);
+        legacyCarryActive = false;
+        oversizedLine = false;
+        lineStartOffset = readPos + nlIdx + 1;
+        sliceStart = nlIdx + 1;
       }
+
+      if (sliceStart < chunkBuf.length) {
+        const tail = chunkBuf.subarray(sliceStart);
+        if (!oversizedLine) {
+          if (carryBuf.length + tail.length <= MAX_LINE_BYTES) {
+            carryBuf = carryBuf.length > 0 ? Buffer.concat([carryBuf, tail]) : Buffer.from(tail);
+          } else {
+            carryBuf = Buffer.alloc(0);
+            oversizedLine = true;
+          }
+        }
+      }
+
+      readPos += bytesRead;
     }
 
     // Also try parsing trailing complete JSON line without newline (common while streaming)
-    const trimmedCarry = carry.trim();
-    if (trimmedCarry && trimmedCarry[0] === '{' && trimmedCarry[trimmedCarry.length - 1] === '}') {
-      try {
-        const rec = JSON.parse(trimmedCarry);
-        processTranscriptRecord(state, rec, st.mtimeMs, cutoffMinBucket);
-        carry = '';
-      } catch {
-        // Keep incomplete JSON line in carry buffer
+    if (!oversizedLine && carryBuf.length > 0) {
+      const trimmedCarry = carryBuf.toString('utf8').trim();
+      if (trimmedCarry && trimmedCarry[0] === '{' && trimmedCarry[trimmedCarry.length - 1] === '}') {
+        try {
+          const rec = JSON.parse(trimmedCarry);
+          processTranscriptRecord(state, rec, st.mtimeMs, cutoffMinBucket);
+          carryBuf = Buffer.alloc(0);
+          legacyCarryActive = false;
+          lineStartOffset = readPos;
+        } catch {
+          // Keep byte offset at lineStartOffset so next scan re-reads the complete line
+        }
       }
     }
 
@@ -496,8 +534,28 @@ export function scanTranscriptFileIncremental(filePath, prevState, { sessionId, 
       }
     }
 
-    state.offset = pos;
-    state.partial = carry.length <= 65536 ? carry : '';
+    if (oversizedLine) {
+      state.offset = readPos;
+      state.partial = '';
+    } else if (carryBuf.length === 0) {
+      state.offset = readPos;
+      state.partial = '';
+    } else if (legacyCarryActive) {
+      const rewound = initialOffset - Buffer.byteLength(state.partial, 'utf8');
+      if (rewound >= 0) {
+        state.offset = rewound;
+        state.partial = '';
+      } else if (carryBuf.length <= 65536) {
+        state.offset = readPos;
+        state.partial = carryBuf.toString('utf8');
+      } else {
+        state.offset = readPos;
+        state.partial = '';
+      }
+    } else {
+      state.offset = lineStartOffset;
+      state.partial = '';
+    }
     state.size = st.size;
     state.mtimeMs = st.mtimeMs;
     state.source = source;

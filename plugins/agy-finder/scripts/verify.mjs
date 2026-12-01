@@ -2189,9 +2189,23 @@ async function verifyAutoUpdater() {
     assert.match(badShaRes.error || '', /SHA-256/);
     assert.ok(readFileSync(join(targetDir, 'sidecars', 'tree', 'main.mjs'), 'utf8').includes('old-v0.3.0'));
 
+    // Mid-install write failure must NOT publish plugin.json 0.3.1 and must roll back earlier files
+    mode = 'normal';
+    const mainPath = join(targetDir, 'sidecars', 'tree', 'main.mjs');
+    const cliPath = join(targetDir, 'sidecars', 'tree', 'cli.mjs');
+    const savedMain = readFileSync(mainPath);
+    rmSync(mainPath, { force: true });
+    mkdirSync(mainPath);
+    const partialFailRes = await performSelfUpdate();
+    assert.equal(partialFailRes.ok, false, 'Update must fail when main.mjs destination is blocked by a directory');
+    assert.equal(JSON.parse(readFileSync(join(targetDir, 'plugin.json'), 'utf8')).version, '0.3.0', 'Failed update must not bump plugin.json version');
+    assert.equal(existsSync(cliPath), false, 'Failed update must roll back newly written files');
+    rmSync(mainPath, { recursive: true, force: true });
+    writeFileSync(mainPath, savedMain);
+
     mode = 'normal';
     const okRes = await performSelfUpdate();
-    assert.equal(okRes.ok, true, `Expected update success: ${okRes.error}`);
+    assert.equal(okRes.ok, true, `Expected retry update success after rollback: ${okRes.error}`);
     assert.equal(okRes.updated, true);
     assert.equal(okRes.previousVersion, '0.3.0');
     assert.equal(okRes.currentVersion, '0.3.1');

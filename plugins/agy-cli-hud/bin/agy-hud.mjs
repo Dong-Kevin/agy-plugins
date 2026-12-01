@@ -7,7 +7,8 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ensurePrivateDir, formatLocalDateKey, readJsonSafe, resolveHudPaths, writeJsonAtomic } from '../lib/paths.mjs';
 import { formatResetCountdown, normalizeAgyQuotaMap, updateWeeklyQuotaLedger } from '../lib/quota.mjs';
@@ -15,6 +16,8 @@ import { formatTokensCompact, formatUsdCompact, formatWeeklyUsedPercent, renderS
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const SYNC_LOCK_STALE_MS = 30_000;
+const SYNC_LOCK_UNPARSED_GRACE_MS = 2_000;
+const SYNC_LOCK_WAIT_MS = 2_000;
 const LIVE_DEDUP_TTL_SEC = 15;
 
 function readStdinBounded(defaultTimeoutMs = 120, maxBytes = 256 * 1024) {
@@ -77,26 +80,99 @@ function isPidAlive(pid) {
   }
 }
 
-function isSyncLockHeld(lockPath, staleMs = SYNC_LOCK_STALE_MS) {
+function isSyncLockHeld(lockPath, staleMs = SYNC_LOCK_STALE_MS, { treatSelfAsHeld = false } = {}) {
+  if (!existsSync(lockPath)) return false;
   const lock = readJsonSafe(lockPath, null);
-  if (!lock || typeof lock !== 'object') return false;
+  if (!lock || typeof lock !== 'object') {
+    try {
+      const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+      return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < SYNC_LOCK_UNPARSED_GRACE_MS;
+    } catch {
+      return false;
+    }
+  }
   const ageMs = Date.now() - Number(lock.ts || 0);
   if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= staleMs) return false;
   const pid = Number(lock.pid);
-  if (pid === process.pid) return false;
+  if (pid === process.pid) return treatSelfAsHeld;
   return isPidAlive(pid);
 }
 
-function acquireSyncLock(paths) {
+function tryAcquireSyncLock(paths, staleMs = SYNC_LOCK_STALE_MS) {
+  const lockPath = paths.syncLockPath;
+  const reclaimPath = `${lockPath}.reclaim`;
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   try {
-    writeJsonAtomic(paths.syncLockPath, { pid: process.pid, ts: Date.now() }, { mode: 0o600, pretty: false });
-  } catch {}
+    ensurePrivateDir(dirname(lockPath));
+  } catch {
+    return { acquired: false, token: null };
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }), null, 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      return { acquired: true, token };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        return { acquired: false, token: null };
+      }
+      if (isSyncLockHeld(lockPath, staleMs, { treatSelfAsHeld: true })) {
+        return { acquired: false, token: null };
+      }
+      let reclaimAcquired = false;
+      try {
+        const rfd = openSync(reclaimPath, 'wx', 0o600);
+        closeSync(rfd);
+        reclaimAcquired = true;
+        if (!isSyncLockHeld(lockPath, staleMs, { treatSelfAsHeld: true })) {
+          try { unlinkSync(lockPath); } catch {}
+        }
+      } catch (reclaimErr) {
+        if (reclaimErr?.code === 'EEXIST') {
+          try {
+            const reclaimAge = Date.now() - statSync(reclaimPath).mtimeMs;
+            if (Number.isFinite(reclaimAge) && reclaimAge >= 5_000) {
+              unlinkSync(reclaimPath);
+            }
+          } catch {}
+        }
+        return { acquired: false, token: null };
+      } finally {
+        if (reclaimAcquired) {
+          try { unlinkSync(reclaimPath); } catch {}
+        }
+      }
+    }
+  }
+  return { acquired: false, token: null };
 }
 
-function releaseSyncLock(paths) {
+async function acquireSyncLockWithWait(paths, { waitMs = 0, staleMs = SYNC_LOCK_STALE_MS } = {}) {
+  const first = tryAcquireSyncLock(paths, staleMs);
+  if (first.acquired || waitMs <= 0) return first;
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, Math.min(40, Math.max(10, deadline - Date.now()))));
+    const retry = tryAcquireSyncLock(paths, staleMs);
+    if (retry.acquired) return retry;
+  }
+  return { acquired: false, token: null };
+}
+
+function releaseSyncLock(paths, token = null) {
   try {
     const lock = readJsonSafe(paths.syncLockPath, null);
-    if (lock && Number(lock.pid) === process.pid && existsSync(paths.syncLockPath)) {
+    if (
+      lock &&
+      Number(lock.pid) === process.pid &&
+      (!token || lock.token === token) &&
+      existsSync(paths.syncLockPath)
+    ) {
       unlinkSync(paths.syncLockPath);
     }
   } catch {}
@@ -281,14 +357,25 @@ function parseScopeOverride(args) {
   return raw;
 }
 
-async function runSync(args, { persist = true } = {}) {
+async function runSync(args, { persist = true, waitForLockMs = null } = {}) {
   const paths = resolveHudPaths();
   const quiet = args.includes('--quiet');
-  if (persist && quiet && isSyncLockHeld(paths.syncLockPath)) {
-    return null;
+  let lockToken = null;
+  if (persist) {
+    const effectiveWaitMs = waitForLockMs != null ? waitForLockMs : (quiet ? 0 : SYNC_LOCK_WAIT_MS);
+    const lockRes = await acquireSyncLockWithWait(paths, { waitMs: effectiveWaitMs });
+    if (!lockRes.acquired) {
+      if (!quiet) {
+        const cachedSnap = readJsonSafe(paths.snapshotPath, null);
+        if (cachedSnap) {
+          process.stdout.write(`${JSON.stringify(cachedSnap, null, 2)}\n`);
+        }
+        return cachedSnap;
+      }
+      return null;
+    }
+    lockToken = lockRes.token;
   }
-  const locked = persist;
-  if (locked) acquireSyncLock(paths);
   try {
     const [
       { buildSessionMetricsFromIncremental, runIncrementalSync, saveIncrementalState },
@@ -367,7 +454,7 @@ async function runSync(args, { persist = true } = {}) {
     }
     return snapshot;
   } finally {
-    if (locked) releaseSyncLock(paths);
+    if (lockToken) releaseSyncLock(paths, lockToken);
   }
 }
 
@@ -433,8 +520,8 @@ function formatSinceResetSubline(winLabel, winStatus, sr, scope, nowSec) {
   let hint = '';
   if (sr.other_surface_suspected) {
     hint = scope === 'cli_only'
-      ? '（消耗可能在桌面端或其他设备，可加 --scope all 合并桌面端）'
-      : '（消耗可能来自其他设备或网页端）';
+      ? '（消耗可能来自桌面端、其他设备或共享配额池，可加 --scope all 合并本机桌面端）'
+      : '（消耗可能来自其他设备、网页端或共享配额池）';
   }
 
   return `  - ${winLabel} 自上次重置${timeTag}: ${quotaPart}${scopeLabel} ${formatTokensCompact(sr.tokens)} tokens${detailStr}${hint}`;
@@ -507,6 +594,7 @@ function formatReadableStatus(snap) {
         if (subWk) lines.push(subWk);
       }
     }
+    lines.push('口径说明: Token / API 等值仅统计本机所选端；配额剩余与今日周耗来自服务端配额池（若开启家庭组共享，则反映共享池总消耗）。');
   } else {
     lines.push('额度: 暂无实时配额缓存（将在下次 agy 对话回调时自动同步）');
   }
@@ -624,7 +712,7 @@ async function runConfigCommand(args) {
     else if (key === 'monthly_paid_usd') patch.monthly_paid_usd = val === 'null' || val === 'auto' ? null : Number(val);
     else patch[key] = val;
     const saved = saveHudConfig(patch, paths);
-    await runSync(['--quiet']);
+    await runSync(['--quiet'], { waitForLockMs: SYNC_LOCK_WAIT_MS });
     console.log(JSON.stringify(saved, null, 2));
     return;
   }
@@ -752,7 +840,7 @@ async function runThemeCommand(args) {
     }
     const normalized = themes.normalizeThemeName(target);
     const saved = saveHudConfig({ theme: normalized }, paths);
-    await runSync(['--quiet']);
+    await runSync(['--quiet'], { waitForLockMs: SYNC_LOCK_WAIT_MS });
     if (asJson) {
       console.log(JSON.stringify({ ok: true, theme: saved.theme }, null, 2));
       return;
@@ -783,7 +871,7 @@ async function runInstallStatusline(args) {
     paths
   });
   if (!uninstall) {
-    await runSync(['--quiet']);
+    await runSync(['--quiet'], { waitForLockMs: SYNC_LOCK_WAIT_MS });
   }
   console.log(JSON.stringify(res, null, 2));
 }
@@ -836,9 +924,9 @@ async function main() {
     if (scopeOverride) {
       const { loadHudConfig } = await import('../lib/snapshot.mjs');
       const isTempScope = scopeOverride !== loadHudConfig(paths).scope;
-      snap = await runSync(syncFlags, { persist: !isTempScope });
+      snap = await runSync(syncFlags, { persist: !isTempScope, waitForLockMs: SYNC_LOCK_WAIT_MS });
     } else if (rest.includes('--refresh') || !existsSync(paths.snapshotPath)) {
-      snap = await runSync(syncFlags);
+      snap = await runSync(syncFlags, { waitForLockMs: SYNC_LOCK_WAIT_MS });
     }
     if (!snap) snap = readJsonSafe(paths.snapshotPath, null);
     process.stdout.write(`${JSON.stringify(snap || {}, null, 2)}\n`);
@@ -857,7 +945,7 @@ async function main() {
       const { loadHudConfig } = await import('../lib/snapshot.mjs');
       persist = scopeOverride === loadHudConfig(paths).scope;
     }
-    const snap = (await runSync(syncFlags, { persist })) || readJsonSafe(paths.snapshotPath, null);
+    const snap = (await runSync(syncFlags, { persist, waitForLockMs: SYNC_LOCK_WAIT_MS })) || readJsonSafe(paths.snapshotPath, null);
     if (rest.includes('--json')) {
       console.log(JSON.stringify(snap || {}, null, 2));
     } else {

@@ -28,6 +28,8 @@ import { fileURLToPath } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 
 import {
+  clearColabToken,
+  getValidColabAccessToken,
   importClientSecretFile,
   refreshColabStatus,
   releaseColabRuntime,
@@ -36,7 +38,8 @@ import {
 import {
   aggregateUsageSince,
   buildSessionMetricsFromIncremental,
-  runIncrementalSync
+  runIncrementalSync,
+  scanTranscriptFileIncremental
 } from '../lib/incremental.mjs';
 import { resolveHudPaths } from '../lib/paths.mjs';
 import { classifyModelQuotaPool } from '../lib/pricing.mjs';
@@ -1301,6 +1304,67 @@ function testDailyWeeklyQuotaTrackerAndReset() {
     assert.equal(staleOldCycle.changed, false);
     assert.equal(staleOldCycle.entry.used_today_percent, 41);
 
+    // 2b) Idle-full weekly reset (resetsAt=null) MUST preserve monotonic watermark so a stale
+    // pre-reset tab cannot inject phantom (100 - oldRem)% usage or double-count reset_count_today
+    const resetToday0911 = localSec(2026, 12, 1, 9, 11, 37);
+    const resetNextWk0924 = localSec(2026, 12, 8, 9, 24, 52);
+    let ng = applyWeeklyPoolObservation(
+      applyWeeklyPoolObservation(null, { weekly_remaining_percent: 15.4, weekly_resets_at: resetToday0911 }, { nowMs: localMs(2026, 11, 30, 23, 55) }).entry,
+      { weekly_remaining_percent: 15.4, weekly_resets_at: resetToday0911 },
+      { nowMs: localMs(2026, 12, 1, 0, 0, 1) }
+    );
+    assert.equal(ng.entry.used_today_percent, 0);
+    assert.equal(ng.entry.reset_count_today, 0);
+    // Server emits untouched full bucket (100%, resets_at=null) right after 09:11:37
+    ng = applyWeeklyPoolObservation(ng.entry, { weekly_remaining_percent: 100, weekly_resets_at: null }, { nowMs: localMs(2026, 12, 1, 9, 12, 0) });
+    assert.equal(ng.changed, true);
+    assert.equal(ng.entry.reset_count_today, 1);
+    assert.equal(ng.entry.last_resets_at, null);
+    assert.equal(ng.entry.min_resets_at, resetToday0911, 'Idle-full reset must preserve expired reset watermark');
+    // Stale concurrent tab replays pre-reset payload (15.4%, reset=09:11:37) at 09:12:30 (only 53s past reset!)
+    const ngStaleAfterNull = applyWeeklyPoolObservation(ng.entry, { weekly_remaining_percent: 15.4, weekly_resets_at: resetToday0911 }, { nowMs: localMs(2026, 12, 1, 9, 12, 30) });
+    assert.equal(ngStaleAfterNull.changed, false, 'Stale pre-reset tab after idle-full null reset must be rejected');
+    assert.equal(ngStaleAfterNull.entry.used_today_percent, 0);
+    assert.equal(ngStaleAfterNull.entry.reset_count_today, 1);
+    // First real turn in new weekly cycle arrives at 09:24:52 (98.8%, reset=12-08 09:24:52)
+    ng = applyWeeklyPoolObservation(ngStaleAfterNull.entry, { weekly_remaining_percent: 98.8, weekly_resets_at: resetNextWk0924 }, { nowMs: localMs(2026, 12, 1, 9, 25, 0) });
+    assert.equal(ng.changed, true);
+    assert.equal(ng.entry.used_today_percent, 1.2, 'Post-reset usage must be exact 1.2% without phantom 84.6%');
+    assert.equal(ng.entry.pre_reset_used_percent, 0);
+    assert.equal(ng.entry.reset_count_today, 1, 'New cycle pinning must not double-count reset_count_today');
+    assert.equal(ng.entry.last_resets_at, resetNextWk0924);
+
+    // 2c) Legacy ledger entry (missing min_resets_at, last_resets_at=null after reset) must still reject expired resetsAt <= nowSec
+    const legacyPostNull = {
+      day_key: '2026-12-01',
+      used_today_percent: 0,
+      pre_reset_used_percent: 0,
+      reset_count_today: 1,
+      cycle_start_remaining_percent: 100,
+      cycle_min_remaining_percent: 100,
+      last_remaining_percent: 100,
+      last_resets_at: null,
+      first_observed_at_ms: localMs(2026, 12, 1, 0, 0, 1),
+      last_observed_at_ms: localMs(2026, 12, 1, 9, 12, 0),
+      baseline_complete: true,
+      unobserved_gap_percent: 0
+    };
+    const legacyExpired = applyWeeklyPoolObservation(legacyPostNull, { weekly_remaining_percent: 15.4, weekly_resets_at: resetToday0911 }, { nowMs: localMs(2026, 12, 1, 9, 12, 15) });
+    assert.equal(legacyExpired.changed, false, 'Legacy null-reset entry must reject already-expired resetsAt');
+    assert.equal(legacyExpired.entry.used_today_percent, 0);
+
+    // 2d) Day rollover must ignore already-expired stale pre-reset observation & preserve watermark on overnight idle-full reset
+    const yestExp = applyWeeklyPoolObservation(null, { weekly_remaining_percent: 15.4, weekly_resets_at: resetToday0911 }, { nowMs: localMs(2026, 11, 30, 22, 0) }).entry;
+    const rolloverExpired = applyWeeklyPoolObservation(yestExp, { weekly_remaining_percent: 15.4, weekly_resets_at: resetToday0911 }, { nowMs: localMs(2026, 12, 1, 10, 0) });
+    assert.equal(rolloverExpired.changed, false, 'Day rollover must ignore already-expired pre-reset payload');
+    assert.equal(rolloverExpired.entry.day_key, '2026-11-30');
+    const rolloverIdleFull = applyWeeklyPoolObservation(yestExp, { weekly_remaining_percent: 100, weekly_resets_at: null }, { nowMs: localMs(2026, 12, 1, 9, 12, 0) });
+    assert.equal(rolloverIdleFull.changed, true);
+    assert.equal(rolloverIdleFull.entry.reset_count_today, 1);
+    assert.equal(rolloverIdleFull.entry.min_resets_at, resetToday0911);
+    const staleAfterRolloverIdle = applyWeeklyPoolObservation(rolloverIdleFull.entry, { weekly_remaining_percent: 15.4, weekly_resets_at: resetToday0911 }, { nowMs: localMs(2026, 12, 1, 9, 13, 0) });
+    assert.equal(staleAfterRolloverIdle.changed, false, 'Stale tab after overnight idle-full rollover must be rejected');
+
     // 3) Extreme mid-day reset cases: >100% cumulative across reset & post-reset rem lower than pre-reset rem
     let over = applyWeeklyPoolObservation(null, { weekly_remaining_percent: 90, weekly_resets_at: resetToday14 }, { nowMs: localMs(2026, 11, 27, 9, 0) });
     over = applyWeeklyPoolObservation(over.entry, { weekly_remaining_percent: 10, weekly_resets_at: resetToday14 }, { nowMs: localMs(2026, 11, 27, 13, 0) });
@@ -1607,10 +1671,10 @@ function testDailyWeeklyQuotaTrackerAndReset() {
     const rows3NoColab = out3NoColab.split('\n');
     assert.equal(rows3NoColab.length, 3, `3-line mode without Colab must produce 3 balanced lines:\n${out3NoColab}`);
     assert.ok(rows3NoColab[0].includes('40%') && rows3NoColab[0].includes('本会话 $1.20'));
-    assert.ok(rows3NoColab[1].includes('今日 2.00M') && rows3NoColab[1].includes('本月 40.0M'));
+    assert.ok(rows3NoColab[1].includes('本机今日 2.00M') && rows3NoColab[1].includes('本月 40.0M'));
     assert.ok(
-      rows3NoColab[2].includes('周 余82% (今用41%↻)') && rows3NoColab[2].includes('周 余88% (今用3%)'),
-      `3-line L3 must show clean complete-baseline weekly consumption:\n${rows3NoColab[2]}`
+      rows3NoColab[2].includes('配额池 Gemini') && rows3NoColab[2].includes('周 余82% (今用41%↻)') && rows3NoColab[2].includes('周 余88% (今用3%)'),
+      `3-line L3 must distinguish server quota pool & show complete-baseline weekly consumption:\n${rows3NoColab[2]}`
     );
 
     // Partial baseline must clearly surface `+` so mid-day cold starts never masquerade as full-day totals
@@ -1684,6 +1748,10 @@ function testDailyWeeklyQuotaTrackerAndReset() {
     assert.ok(
       /今日周耗 23%\+（自 \d{2}:\d{2} 起计；今日已重置：重置前 15% \+ 重置后 8%）/.test(statusText),
       `agy-hud status must display transparent start-time & pre/post reset breakdown:\n${statusText}`
+    );
+    assert.ok(
+      statusText.includes('口径说明:') && statusText.includes('共享池总消耗'),
+      `agy-hud status must clarify local-token vs server-quota-pool scope:\n${statusText}`
     );
     const snapJson = JSON.parse(readFileSync(paths.snapshotPath, 'utf8'));
     assert.equal(snapJson.quotas.gemini.weekly.used_today_percent, 23);
@@ -2399,6 +2467,102 @@ function testSinceLastResetUsageTracking() {
   }
 }
 
+async function testRound1HardeningRegressions() {
+  const work = mkdtempSync(join(tmpdir(), 'agy-hud-r1-hardening-'));
+  const prevHome = process.env.AGY_HUD_HOME;
+  try {
+    process.env.AGY_HUD_HOME = work;
+    const paths = resolveHudPaths();
+
+    // 1. >64 KiB incomplete JSONL line split across two scans must NOT be dropped
+    const longPad = 'x'.repeat(70_000);
+    const fullLine = `${JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      step_index: 1,
+      model: 'gemini-3-pro',
+      created_at: new Date().toISOString(),
+      input_tokens: 100,
+      output_tokens: 25,
+      cache_read_tokens: 40,
+      response: longPad
+    })}\n`;
+    const splitPath = join(work, 'long_transcript.jsonl');
+    writeFileSync(splitPath, fullLine.slice(0, 68_000), 'utf8');
+    const scan1 = scanTranscriptFileIncremental(splitPath, null, {
+      sessionId: '00000000-0000-4000-8000-000000000091',
+      source: 'cli'
+    });
+    assert.equal(scan1.state.offset, 0, 'Incomplete >64 KiB line must keep byte cursor at line start');
+    assert.equal(scan1.state.session.turns, 0);
+
+    // Re-scanning unchanged partial file must short-circuit
+    const scan1Again = scanTranscriptFileIncremental(splitPath, scan1.state, {
+      sessionId: '00000000-0000-4000-8000-000000000091',
+      source: 'cli'
+    });
+    assert.equal(scan1Again.changed, false);
+
+    appendFileSync(splitPath, fullLine.slice(68_000), 'utf8');
+    const scan2 = scanTranscriptFileIncremental(splitPath, scan1.state, {
+      sessionId: '00000000-0000-4000-8000-000000000091',
+      source: 'cli'
+    });
+    assert.equal(scan2.changed, true);
+    assert.equal(scan2.state.session.turns, 1, 'Completed >64 KiB JSONL line must be counted');
+    assert.equal(scan2.state.session.inputTokens, 100);
+    assert.equal(scan2.state.offset, Buffer.byteLength(fullLine, 'utf8'));
+
+    // 2. colab logout must disable fallback to legacy plugin token without deleting legacy file
+    mkdirSync(paths.legacyColabDataDir, { recursive: true });
+    const legacyTokenPath = join(paths.legacyColabDataDir, 'token.json');
+    writeFileSync(legacyTokenPath, JSON.stringify({
+      access_token: 'legacy-demo-token',
+      expiry_date: Date.now() + 3_600_000
+    }), 'utf8');
+    assert.equal(await getValidColabAccessToken(paths), 'legacy-demo-token');
+    clearColabToken(paths);
+    assert.equal(await getValidColabAccessToken(paths), null, 'Logout must block legacy token fallback');
+    assert.equal(existsSync(legacyTokenPath), true, 'Logout must not delete another plugin token file');
+    saveColabToken({ access_token: 'fresh-own-token', expiry_date: Date.now() + 3_600_000 }, paths);
+    assert.equal(await getValidColabAccessToken(paths), 'fresh-own-token', 'Explicit login must re-enable Colab token');
+
+    // 3. Exclusive sync lock: live holder must block concurrent `sync --quiet` without clobbering lock
+    mkdirSync(paths.dataDir, { recursive: true });
+    const heldLockPayload = JSON.stringify({ pid: process.pid, ts: Date.now(), token: 'holder-sentinel' });
+    writeFileSync(paths.syncLockPath, heldLockPayload, 'utf8');
+    const envIso = { ...process.env, AGY_HUD_HOME: work, AGY_HUD_NO_BG_SYNC: '1' };
+    execFileSync(process.execPath, [BIN_PATH, 'sync', '--quiet'], { env: envIso, encoding: 'utf8' });
+    assert.equal(readFileSync(paths.syncLockPath, 'utf8'), heldLockPayload, 'Contended sync --quiet must not overwrite live sync.lock');
+    assert.equal(existsSync(paths.snapshotPath), false, 'Contended sync --quiet must skip scanning and writing snapshot');
+
+    // Stale dead-PID lock must be reclaimed cleanly
+    writeFileSync(paths.syncLockPath, JSON.stringify({ pid: 99999999, ts: Date.now() - 120_000, token: 'dead-lock' }), 'utf8');
+    execFileSync(process.execPath, [BIN_PATH, 'sync', '--quiet'], { env: envIso, encoding: 'utf8' });
+    assert.equal(existsSync(paths.snapshotPath), true, 'Stale sync.lock must be reclaimed and allow sync to complete');
+    assert.equal(existsSync(paths.syncLockPath), false, 'Completed sync must release its sync.lock');
+
+    // 4. Windows install.ps1 uninstall must verify process identity before stopping legacy PID
+    const ps1Source = readFileSync(join(PLUGIN_ROOT, 'install.ps1'), 'utf8');
+    const verifyJsMatch = /\$VerifyJs\s*=\s*@'\r?\n([\s\S]*?)\r?\n'@/.exec(ps1Source);
+    assert.ok(verifyJsMatch, 'install.ps1 must retain parseable $VerifyJs block');
+    const verifyJsCode = verifyJsMatch[1];
+    assert.ok(
+      verifyJsCode.includes('Win32_Process') &&
+        verifyJsCode.includes('isLegacyWorker(proc.Name, proc.CommandLine)') &&
+        verifyJsCode.includes('--worker') &&
+        verifyJsCode.includes('agy-hud'),
+      'install.ps1 $VerifyJs must verify node executable & worker command line before signalling legacy PID'
+    );
+
+    pass('Round 1 hardening regressions (>64 KiB JSONL cursor, Colab logout legacy isolation, exclusive sync.lock & Windows PID verification)');
+  } finally {
+    if (prevHome === undefined) delete process.env.AGY_HUD_HOME;
+    else process.env.AGY_HUD_HOME = prevHome;
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testZeroCdpCompliance();
   testIncrementalJsonlAndRollup();
@@ -2413,6 +2577,7 @@ async function main() {
   await testMockColabApiAndPermissions();
   testIsolatedInstallUninstall();
   await testAutoUpdater();
+  await testRound1HardeningRegressions();
   console.log('[agy-cli-hud] All plugin checks passed.');
 }
 
