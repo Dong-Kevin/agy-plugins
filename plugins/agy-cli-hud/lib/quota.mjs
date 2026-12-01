@@ -11,6 +11,7 @@ export const WEEKLY_WINDOW_SEC = 7 * 86_400;
 const FIVE_HOUR_FUTURE_SLACK_SEC = 1800;
 const WEEKLY_FUTURE_SLACK_SEC = 3600;
 const ACTIVE_WINDOW_START_GRACE_SEC = 60;
+const EXPIRED_RESET_GRACE_SEC = 60;
 const RESET_SHIFT_THRESHOLD_SEC = 3600;
 const MIDNIGHT_BRIDGE_MS = 30 * 60_000;
 const HEARTBEAT_REFRESH_MS = 8 * 60_000;
@@ -298,6 +299,9 @@ function normalizePrevPoolEntry(raw) {
   const resetsAt = typeof raw.last_resets_at === 'number' && Number.isFinite(raw.last_resets_at) && raw.last_resets_at > 1_000_000_000
     ? Math.round(raw.last_resets_at)
     : null;
+  const minResetsAt = typeof raw.min_resets_at === 'number' && Number.isFinite(raw.min_resets_at) && raw.min_resets_at > 1_000_000_000
+    ? Math.round(raw.min_resets_at)
+    : null;
   const obsMs = typeof raw.last_observed_at_ms === 'number' && Number.isFinite(raw.last_observed_at_ms)
     ? Math.round(raw.last_observed_at_ms)
     : null;
@@ -321,6 +325,7 @@ function normalizePrevPoolEntry(raw) {
     cycle_min_remaining_percent: minRem,
     last_remaining_percent: lastRem,
     last_resets_at: resetsAt,
+    min_resets_at: minResetsAt,
     first_observed_at_ms: firstObsMs,
     last_observed_at_ms: obsMs,
     baseline_complete: baselineComplete,
@@ -361,6 +366,8 @@ export function applyWeeklyPoolObservation(
     return { entry: prev, changed: false };
   }
 
+  const isExpiredResetsAt = resetsAt != null && resetsAt <= nowSec - EXPIRED_RESET_GRACE_SEC;
+
   // Same local calendar day: optional earlier-anchor backfill (e.g., morning Desktop snapshot
   // discovered during background sync after CLI initialized later the same day).
   const anchorCeilingMs = prev?.first_observed_at_ms ?? prev?.last_observed_at_ms ?? null;
@@ -372,10 +379,16 @@ export function applyWeeklyPoolObservation(
     anchorCeilingMs != null &&
     tsMs < anchorCeilingMs
   ) {
+    const blockedByWatermark = Boolean(
+      isExpiredResetsAt ||
+      (prev.min_resets_at != null && resetsAt != null && resetsAt < prev.min_resets_at + RESET_SHIFT_THRESHOLD_SEC)
+    );
     const sameCycle =
-      prev.last_resets_at == null ||
-      resetsAt == null ||
-      Math.abs(resetsAt - prev.last_resets_at) < RESET_SHIFT_THRESHOLD_SEC;
+      !blockedByWatermark && (
+        prev.last_resets_at == null ||
+        resetsAt == null ||
+        Math.abs(resetsAt - prev.last_resets_at) < RESET_SHIFT_THRESHOLD_SEC
+      );
     if (sameCycle && rem > prev.cycle_start_remaining_percent) {
       const gained = rem - prev.cycle_start_remaining_percent;
       const nextStart = rem;
@@ -394,6 +407,7 @@ export function applyWeeklyPoolObservation(
           used_today_percent: nextUsed,
           cycle_start_remaining_percent: nextStart,
           last_resets_at: prev.last_resets_at ?? resetsAt,
+          min_resets_at: prev.min_resets_at,
           first_observed_at_ms: tsMs,
           baseline_complete: nextComplete,
           unobserved_gap_percent: nextComplete ? 0 : nextGap
@@ -412,6 +426,15 @@ export function applyWeeklyPoolObservation(
 
   // First observation ever or new local calendar day rollover
   if (!prev || todayKey > prev.day_key) {
+    if (isExpiredResetsAt) {
+      return { entry: prev, changed: false };
+    }
+    if (prev?.last_resets_at != null && resetsAt != null && resetsAt < prev.last_resets_at - RESET_SHIFT_THRESHOLD_SEC) {
+      return { entry: prev, changed: false };
+    }
+    if (prev?.min_resets_at != null && resetsAt != null && resetsAt < prev.min_resets_at + RESET_SHIFT_THRESHOLD_SEC) {
+      return { entry: prev, changed: false };
+    }
     const prevResetFellToday = Boolean(
       prev &&
       prev.last_resets_at != null &&
@@ -430,6 +453,9 @@ export function applyWeeklyPoolObservation(
     const startedToday = prevResetFellToday || prevResetExpiredToday || isWeeklyWindowStartedToday(resetsAt, todayKey, tsMs);
 
     if (startedToday) {
+      const rolloverMinResetsAt = (prevResetFellToday || prevResetExpiredToday) && prev?.last_resets_at != null
+        ? Math.max(prev.min_resets_at || 0, prev.last_resets_at)
+        : (prev?.min_resets_at ?? null);
       return {
         entry: {
           day_key: todayKey,
@@ -440,6 +466,7 @@ export function applyWeeklyPoolObservation(
           cycle_min_remaining_percent: rem,
           last_remaining_percent: rem,
           last_resets_at: resetsAt,
+          min_resets_at: rolloverMinResetsAt,
           first_observed_at_ms: tsMs,
           last_observed_at_ms: tsMs,
           baseline_complete: true,
@@ -468,6 +495,9 @@ export function applyWeeklyPoolObservation(
       (todayStartMs - prev.last_observed_at_ms) <= MIDNIGHT_BRIDGE_MS &&
       rem <= prev.last_remaining_percent
     );
+    const carriedMinResetsAt = prev?.min_resets_at != null && (
+      resetsAt == null || resetsAt >= prev.min_resets_at + RESET_SHIFT_THRESHOLD_SEC
+    ) ? prev.min_resets_at : null;
     if (bridgedMidnight) {
       const startRem = prev.last_remaining_percent;
       return {
@@ -480,6 +510,7 @@ export function applyWeeklyPoolObservation(
           cycle_min_remaining_percent: rem,
           last_remaining_percent: rem,
           last_resets_at: resetsAt ?? prev.last_resets_at,
+          min_resets_at: carriedMinResetsAt,
           first_observed_at_ms: tsMs,
           last_observed_at_ms: tsMs,
           baseline_complete: true,
@@ -517,6 +548,7 @@ export function applyWeeklyPoolObservation(
         cycle_min_remaining_percent: rem,
         last_remaining_percent: rem,
         last_resets_at: resetsAt,
+        min_resets_at: carriedMinResetsAt,
         first_observed_at_ms: tsMs,
         last_observed_at_ms: tsMs,
         baseline_complete: baselineComplete,
@@ -527,7 +559,15 @@ export function applyWeeklyPoolObservation(
   }
 
   // Same local calendar day: ignore stale observations from an earlier weekly cycle
+  // (including when an idle-full reset cleared `last_resets_at` to null while awaiting
+  // the new cycle's first request, or when a legacy entry receives an already-expired reset_time).
   if (prev.last_resets_at != null && resetsAt != null && resetsAt < prev.last_resets_at - RESET_SHIFT_THRESHOLD_SEC) {
+    return { entry: prev, changed: false };
+  }
+  if (prev.min_resets_at != null && resetsAt != null && resetsAt < prev.min_resets_at + RESET_SHIFT_THRESHOLD_SEC) {
+    return { entry: prev, changed: false };
+  }
+  if (prev.last_resets_at == null && resetsAt != null && resetsAt <= nowSec) {
     return { entry: prev, changed: false };
   }
 
@@ -547,6 +587,9 @@ export function applyWeeklyPoolObservation(
     const preReset = round1(prev.used_today_percent);
     const postReset = round1(Math.max(0, 100 - rem));
     const nextObsMs = prev.last_observed_at_ms != null ? Math.max(prev.last_observed_at_ms, tsMs) : tsMs;
+    const nextMinResetsAt = prev.last_resets_at != null
+      ? Math.max(prev.min_resets_at || 0, prev.last_resets_at)
+      : prev.min_resets_at;
     return {
       entry: {
         day_key: todayKey,
@@ -557,6 +600,7 @@ export function applyWeeklyPoolObservation(
         cycle_min_remaining_percent: rem,
         last_remaining_percent: rem,
         last_resets_at: resetsAt,
+        min_resets_at: nextMinResetsAt,
         first_observed_at_ms: prev.first_observed_at_ms,
         last_observed_at_ms: nextObsMs,
         baseline_complete: prev.baseline_complete,
@@ -597,6 +641,7 @@ export function applyWeeklyPoolObservation(
       cycle_min_remaining_percent: nextMin,
       last_remaining_percent: nextMin,
       last_resets_at: nextResetsAt,
+      min_resets_at: prev.min_resets_at,
       first_observed_at_ms: prev.first_observed_at_ms,
       last_observed_at_ms: nextObsMs,
       baseline_complete: prev.baseline_complete,

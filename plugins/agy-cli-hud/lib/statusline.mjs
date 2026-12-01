@@ -516,10 +516,11 @@ function formatColabDetailLine(colab, C, { narrow = false, mode = null } = {}) {
   return parts.join(paint(' · ', C.muted));
 }
 
-function formatTodaySeg(tokens, cost, C, { showCost = true } = {}) {
+function formatTodaySeg(tokens, cost, C, { showCost = true, localTag = false } = {}) {
+  const label = localTag ? '本机今日' : '今日';
   const text = showCost
-    ? `今日 ${formatTokensCompact(tokens)} (${formatUsdCompact(cost)})`
-    : `今日 ${formatTokensCompact(tokens)}`;
+    ? `${label} ${formatTokensCompact(tokens)} (${formatUsdCompact(cost)})`
+    : `${label} ${formatTokensCompact(tokens)}`;
   return paint(text, C.total);
 }
 
@@ -626,19 +627,35 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
       : `${ctxLabel} ${pctStr}`
   );
 
+  const formatQuotaBlocks = (poolBlocks, extraBlocks = [], prefixLabel = '') => {
+    if (!poolBlocks.length && !extraBlocks.length) return '';
+    if (!poolBlocks.length || !prefixLabel) return [...poolBlocks, ...extraBlocks].join(pipe);
+    const head = `${paint(prefixLabel, C.quota, { dim: true })} ${poolBlocks[0]}`;
+    return [head, ...poolBlocks.slice(1), ...extraBlocks].join(pipe);
+  };
+
   const buildQuotaLine = (modes, colabMode = null) => {
-    const candidates = modes.map((qMode) => () => {
-      const blocks = [];
-      const gp = formatPoolSegment(gPool, { mode: qMode, C, nowSec });
-      const ngp = formatPoolSegment(ngPool, { mode: qMode, C, nowSec });
-      if (gp) blocks.push(gp);
-      if (ngp) blocks.push(ngp);
-      if (colabMode) {
-        const cb = formatColabCompact(view.colab, { tierMode: colabMode, C });
-        if (cb) blocks.push(cb);
+    const candidates = [];
+    for (const qMode of modes) {
+      const prefixes = qMode === 'full'
+        ? ['配额池', '池', '']
+        : (qMode === 'mid' || qMode === 'compact' ? ['池', ''] : ['']);
+      for (const prefixLabel of prefixes) {
+        candidates.push(() => {
+          const poolBlocks = [];
+          const extraBlocks = [];
+          const gp = formatPoolSegment(gPool, { mode: qMode, C, nowSec });
+          const ngp = formatPoolSegment(ngPool, { mode: qMode, C, nowSec });
+          if (gp) poolBlocks.push(gp);
+          if (ngp) poolBlocks.push(ngp);
+          if (colabMode) {
+            const cb = formatColabCompact(view.colab, { tierMode: colabMode, C });
+            if (cb) extraBlocks.push(cb);
+          }
+          return formatQuotaBlocks(poolBlocks, extraBlocks, prefixLabel);
+        });
       }
-      return blocks.join(pipe);
-    });
+    }
     return pickFittingLine(candidates, maxW);
   };
 
@@ -677,7 +694,7 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
   // 3-line layered mode: dedicated quota row (with daily weekly-quota consumption) so every row breathes cleanly
   if (linesMode === 3) {
     const hasColab = Boolean(view.colab);
-    const buildL1Three = ({ barW, includeTok, compactCache, includeLastCache, includeTps, includeCost, labelCost, includeSaved, includeToday, showTodayCost }) => {
+    const buildL1Three = ({ barW, includeTok, compactCache, includeLastCache, includeTps, includeCost, labelCost, includeSaved, includeToday, showTodayCost, localToday = false }) => {
       const l1 = [buildCtxPart(barW, includeTok)];
       if (view.avgCache != null) {
         l1.push(formatCacheSeg(view.avgCache, includeLastCache ? view.lastCache : null, view.coldStart, C, { compact: compactCache }));
@@ -692,17 +709,19 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
         }));
       }
       if (includeToday && hasToday) {
-        l1.push(formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: showTodayCost }));
+        l1.push(formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: showTodayCost, localTag: localToday }));
       }
       return l1.join(sep);
     };
 
     const l1Candidates = tierMode === 'wide'
       ? [
-          () => buildL1Three({ barW: 10, includeTok: true, compactCache: false, includeLastCache: true, includeTps: true, includeCost: true, labelCost: true, includeSaved: !hasColab, includeToday: hasColab, showTodayCost: true }),
-          () => buildL1Three({ barW: 8, includeTok: true, compactCache: false, includeLastCache: false, includeTps: true, includeCost: true, labelCost: true, includeSaved: !hasColab, includeToday: hasColab, showTodayCost: true }),
-          () => buildL1Three({ barW: 6, includeTok: false, compactCache: true, includeLastCache: false, includeTps: true, includeCost: true, labelCost: false, includeSaved: false, includeToday: hasColab, showTodayCost: true }),
-          () => buildL1Three({ barW: 6, includeTok: false, compactCache: true, includeLastCache: false, includeTps: true, includeCost: true, labelCost: false, includeSaved: false, includeToday: hasColab, showTodayCost: false })
+          () => buildL1Three({ barW: 10, includeTok: true, compactCache: false, includeLastCache: true, includeTps: true, includeCost: true, labelCost: true, includeSaved: !hasColab, includeToday: hasColab, showTodayCost: true, localToday: true }),
+          () => buildL1Three({ barW: 10, includeTok: true, compactCache: false, includeLastCache: true, includeTps: true, includeCost: true, labelCost: true, includeSaved: !hasColab, includeToday: hasColab, showTodayCost: true, localToday: false }),
+          () => buildL1Three({ barW: 8, includeTok: true, compactCache: false, includeLastCache: false, includeTps: true, includeCost: true, labelCost: true, includeSaved: !hasColab, includeToday: hasColab, showTodayCost: true, localToday: true }),
+          () => buildL1Three({ barW: 8, includeTok: true, compactCache: false, includeLastCache: false, includeTps: true, includeCost: true, labelCost: true, includeSaved: !hasColab, includeToday: hasColab, showTodayCost: true, localToday: false }),
+          () => buildL1Three({ barW: 6, includeTok: false, compactCache: true, includeLastCache: false, includeTps: true, includeCost: true, labelCost: false, includeSaved: false, includeToday: hasColab, showTodayCost: true, localToday: false }),
+          () => buildL1Three({ barW: 6, includeTok: false, compactCache: true, includeLastCache: false, includeTps: true, includeCost: true, labelCost: false, includeSaved: false, includeToday: hasColab, showTodayCost: false, localToday: false })
         ]
       : (tierMode === 'mid'
           ? [
@@ -733,9 +752,9 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
       if (l3) out.push(l3);
     } else {
       const activePool = (view.activePoolId && view.pools.find((p) => p.id === view.activePoolId)) || gPool || ngPool || null;
-      const buildUsageLine = ({ includeMonth = true, resetMode = 'none' } = {}) => {
+      const buildUsageLine = ({ includeMonth = true, resetMode = 'none', localToday = true } = {}) => {
         const leftBits = [];
-        if (hasToday) leftBits.push(formatTodaySeg(view.todayTokens, view.todayCost, C));
+        if (hasToday) leftBits.push(formatTodaySeg(view.todayTokens, view.todayCost, C, { localTag: localToday }));
         if (includeMonth && hasMonth) leftBits.push(formatMonthSeg(view.monthTokens, view.monthCost, C));
         const left = leftBits.join(sep);
         let right = '';
@@ -752,16 +771,20 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
       const usageRow = tierMode === 'narrow'
         ? (hasToday
             ? pickFittingLine([
-                () => formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: true }),
-                () => formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: false })
+                () => formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: true, localTag: false }),
+                () => formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: false, localTag: false })
               ], maxW)
             : formatSinceResetSeg(activePool, C, { showCost: false, includeWeekly: false }))
         : pickFittingLine([
-            () => buildUsageLine({ includeMonth: true, resetMode: 'full' }),
-            () => buildUsageLine({ includeMonth: true, resetMode: 'compact' }),
-            () => buildUsageLine({ includeMonth: true, resetMode: '5h_only' }),
-            () => buildUsageLine({ includeMonth: true, resetMode: 'none' }),
-            () => buildUsageLine({ includeMonth: false, resetMode: 'none' })
+            () => buildUsageLine({ includeMonth: true, resetMode: 'full', localToday: true }),
+            () => buildUsageLine({ includeMonth: true, resetMode: 'full', localToday: false }),
+            () => buildUsageLine({ includeMonth: true, resetMode: 'compact', localToday: true }),
+            () => buildUsageLine({ includeMonth: true, resetMode: 'compact', localToday: false }),
+            () => buildUsageLine({ includeMonth: true, resetMode: '5h_only', localToday: true }),
+            () => buildUsageLine({ includeMonth: true, resetMode: '5h_only', localToday: false }),
+            () => buildUsageLine({ includeMonth: true, resetMode: 'none', localToday: true }),
+            () => buildUsageLine({ includeMonth: true, resetMode: 'none', localToday: false }),
+            () => buildUsageLine({ includeMonth: false, resetMode: 'none', localToday: false })
           ], maxW);
       if (usageRow) out.push(usageRow);
       if (quotaRow) out.push(quotaRow);
@@ -770,7 +793,7 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
   }
 
   // Default 2-line layered mode
-  const buildL1Two = ({ barW, includeTok, compactCache, includeLastCache, includeTps, includeCost, labelCost, showTodayCost }) => {
+  const buildL1Two = ({ barW, includeTok, compactCache, includeLastCache, includeTps, includeCost, labelCost, showTodayCost, localToday = false }) => {
     const l1 = [buildCtxPart(barW, includeTok)];
     if (view.avgCache != null) {
       l1.push(formatCacheSeg(view.avgCache, includeLastCache ? view.lastCache : null, view.coldStart, C, { compact: compactCache }));
@@ -778,7 +801,7 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
     if (includeTps && hasTps) l1.push(formatTpsSeg(view.tps, C));
     if (includeCost && view.sessCost > 0) l1.push(formatSessionCostSeg(view.sessCost, C, { labeled: labelCost }));
     if (hasToday && (showTodayCost || view.todayTokens > 0)) {
-      l1.push(formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: showTodayCost }));
+      l1.push(formatTodaySeg(view.todayTokens, view.todayCost, C, { showCost: showTodayCost, localTag: localToday }));
     }
     return l1.join(sep);
   };
@@ -786,9 +809,11 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
   const l1Line = pickFittingLine(
     tierMode === 'wide'
       ? [
-          () => buildL1Two({ barW: 8, includeTok: true, compactCache: false, includeLastCache: true, includeTps: true, includeCost: true, labelCost: true, showTodayCost: true }),
-          () => buildL1Two({ barW: 8, includeTok: true, compactCache: false, includeLastCache: false, includeTps: true, includeCost: true, labelCost: true, showTodayCost: true }),
-          () => buildL1Two({ barW: 6, includeTok: false, compactCache: true, includeLastCache: false, includeTps: true, includeCost: true, labelCost: false, showTodayCost: true })
+          () => buildL1Two({ barW: 8, includeTok: true, compactCache: false, includeLastCache: true, includeTps: true, includeCost: true, labelCost: true, showTodayCost: true, localToday: true }),
+          () => buildL1Two({ barW: 8, includeTok: true, compactCache: false, includeLastCache: true, includeTps: true, includeCost: true, labelCost: true, showTodayCost: true, localToday: false }),
+          () => buildL1Two({ barW: 8, includeTok: true, compactCache: false, includeLastCache: false, includeTps: true, includeCost: true, labelCost: true, showTodayCost: true, localToday: true }),
+          () => buildL1Two({ barW: 8, includeTok: true, compactCache: false, includeLastCache: false, includeTps: true, includeCost: true, labelCost: true, showTodayCost: true, localToday: false }),
+          () => buildL1Two({ barW: 6, includeTok: false, compactCache: true, includeLastCache: false, includeTps: true, includeCost: true, labelCost: false, showTodayCost: true, localToday: false })
         ]
       : (tierMode === 'mid'
           ? [
@@ -801,36 +826,44 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
     maxW
   );
 
-  const buildL2Pair = (qMode, cMode) => {
-    const blocks = [];
+  const buildL2Pair = (qMode, cMode, prefixLabel = '') => {
+    const poolBlocks = [];
+    const extraBlocks = [];
     const gp = formatPoolSegment(gPool, { mode: qMode, C, nowSec });
     const ngp = formatPoolSegment(ngPool, { mode: qMode, C, nowSec });
-    if (gp) blocks.push(gp);
-    if (ngp) blocks.push(ngp);
+    if (gp) poolBlocks.push(gp);
+    if (ngp) poolBlocks.push(ngp);
     if (cMode) {
       const cb = formatColabCompact(view.colab, { tierMode: cMode, C });
-      if (cb) blocks.push(cb);
+      if (cb) extraBlocks.push(cb);
     }
-    return blocks.join(pipe);
+    return formatQuotaBlocks(poolBlocks, extraBlocks, prefixLabel);
   };
 
   const l2Candidates = tierMode === 'wide'
     ? [
-        () => buildL2Pair('full', 'wide'),
-        () => buildL2Pair('full', 'mid'),
-        () => buildL2Pair('full', 'narrow'),
-        () => buildL2Pair('mid', 'narrow'),
-        () => buildL2Pair('compact', 'narrow')
+        () => buildL2Pair('full', 'wide', '配额池'),
+        () => buildL2Pair('full', 'wide', '池'),
+        () => buildL2Pair('full', 'wide', ''),
+        () => buildL2Pair('full', 'mid', '配额池'),
+        () => buildL2Pair('full', 'mid', '池'),
+        () => buildL2Pair('full', 'mid', ''),
+        () => buildL2Pair('full', 'narrow', '池'),
+        () => buildL2Pair('full', 'narrow', ''),
+        () => buildL2Pair('mid', 'narrow', '池'),
+        () => buildL2Pair('mid', 'narrow', ''),
+        () => buildL2Pair('compact', 'narrow', '')
       ]
     : (tierMode === 'mid'
         ? [
-            () => buildL2Pair('compact', 'mid'),
-            () => buildL2Pair('compact', 'narrow'),
-            () => buildL2Pair('narrow', 'narrow')
+            () => buildL2Pair('compact', 'mid', '池'),
+            () => buildL2Pair('compact', 'mid', ''),
+            () => buildL2Pair('compact', 'narrow', ''),
+            () => buildL2Pair('narrow', 'narrow', '')
           ]
         : [
-            () => buildL2Pair('narrow', 'narrow'),
-            () => buildL2Pair('narrow', null)
+            () => buildL2Pair('narrow', 'narrow', ''),
+            () => buildL2Pair('narrow', null, '')
           ]);
 
   const l2Line = pickFittingLine(l2Candidates, maxW);
