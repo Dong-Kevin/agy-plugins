@@ -391,6 +391,8 @@ function resolveLiveView(stdinPayload, summary, { nowMs = Date.now(), quotaLedge
     sessSaved,
     todayTokens: s.today_tokens || 0,
     todayCost: s.today_cost || 0,
+    todayPools: s.today_pools && typeof s.today_pools === 'object' ? s.today_pools : null,
+    line2Slot: typeof s.line2_slot === 'string' ? s.line2_slot : null,
     monthTokens: s.month_tokens || 0,
     monthCost: s.month_cost || 0,
     activePoolId,
@@ -526,6 +528,43 @@ function formatTodaySeg(tokens, cost, C, { showCost = true, localTag = false } =
 
 function formatMonthSeg(tokens, cost, C) {
   return paint(`本月 ${formatTokensCompact(tokens)} (${formatUsdCompact(cost)})`, C.total);
+}
+
+function formatLocalPoolSlot(todayPools, C, { mode = 'local_quota_pct', compact = false } = {}) {
+  if (!todayPools || typeof todayPools !== 'object') return '';
+  const gCost = Math.max(0, Number(todayPools.g_cost) || 0);
+  const ngCost = Math.max(0, Number(todayPools.ng_cost) || 0);
+  const gPct = todayPools.g_pct != null && Number.isFinite(Number(todayPools.g_pct))
+    ? Math.max(0, Number(todayPools.g_pct))
+    : null;
+  const ngPct = todayPools.ng_pct != null && Number.isFinite(Number(todayPools.ng_pct))
+    ? Math.max(0, Number(todayPools.ng_pct))
+    : null;
+
+  if (mode === 'pool_usd') {
+    const bits = [];
+    if (gCost > 0) bits.push(`G${formatUsdCompact(gCost)}`);
+    if (ngCost > 0) bits.push(`非G${formatUsdCompact(ngCost)}`);
+    if (!bits.length) return '';
+    return compact
+      ? paint(bits.join(' '), C.total)
+      : `${paint('分池', C.quota, { dim: true })} ${paint(bits.join(' '), C.total)}`;
+  }
+
+  // Default: local_quota_pct (honestly marked as estimate `本机约占周`)
+  const bits = [];
+  if (gCost > 0 && gPct != null) {
+    bits.push(`G${formatWeeklyUsedPercent(gPct) || `${gPct}%`}`);
+  }
+  if (ngCost > 0 && ngPct != null) {
+    bits.push(`非G${formatWeeklyUsedPercent(ngPct) || `${ngPct}%`}`);
+  }
+  if (!bits.length) {
+    if (gPct === 0 && ngPct === 0) bits.push('0%');
+    else return '';
+  }
+  const tag = compact ? '约占周' : '本机约占周';
+  return `${paint(tag, C.quota, { dim: true })} ${paint(bits.join(' '), C.total)}`;
 }
 
 function formatSinceResetSeg(pool, C, { showCost = true, includeWeekly = true } = {}) {
@@ -752,10 +791,23 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
       if (l3) out.push(l3);
     } else {
       const activePool = (view.activePoolId && view.pools.find((p) => p.id === view.activePoolId)) || gPool || ngPool || null;
-      const buildUsageLine = ({ includeMonth = true, resetMode = 'none', localToday = true } = {}) => {
+      const requestedSlot = options.line2Slot || view.line2Slot || (view.todayPools ? 'local_quota_pct' : 'month');
+      const effectiveSlot = (requestedSlot === 'local_quota_pct' || requestedSlot === 'pool_usd') && !view.todayPools
+        ? 'month'
+        : requestedSlot;
+      const buildSecondSlot = ({ compactSlot = false } = {}) => {
+        if (effectiveSlot === 'month') {
+          return hasMonth ? formatMonthSeg(view.monthTokens, view.monthCost, C) : '';
+        }
+        return formatLocalPoolSlot(view.todayPools, C, { mode: effectiveSlot, compact: compactSlot });
+      };
+      const buildUsageLine = ({ includeSecond = true, compactSlot = false, resetMode = 'none', localToday = true } = {}) => {
         const leftBits = [];
         if (hasToday) leftBits.push(formatTodaySeg(view.todayTokens, view.todayCost, C, { localTag: localToday }));
-        if (includeMonth && hasMonth) leftBits.push(formatMonthSeg(view.monthTokens, view.monthCost, C));
+        if (includeSecond) {
+          const second = buildSecondSlot({ compactSlot });
+          if (second) leftBits.push(second);
+        }
         const left = leftBits.join(sep);
         let right = '';
         if (resetMode === 'full') {
@@ -776,15 +828,16 @@ export function renderStatusLine(stdinPayload, summary, options = {}) {
               ], maxW)
             : formatSinceResetSeg(activePool, C, { showCost: false, includeWeekly: false }))
         : pickFittingLine([
-            () => buildUsageLine({ includeMonth: true, resetMode: 'full', localToday: true }),
-            () => buildUsageLine({ includeMonth: true, resetMode: 'full', localToday: false }),
-            () => buildUsageLine({ includeMonth: true, resetMode: 'compact', localToday: true }),
-            () => buildUsageLine({ includeMonth: true, resetMode: 'compact', localToday: false }),
-            () => buildUsageLine({ includeMonth: true, resetMode: '5h_only', localToday: true }),
-            () => buildUsageLine({ includeMonth: true, resetMode: '5h_only', localToday: false }),
-            () => buildUsageLine({ includeMonth: true, resetMode: 'none', localToday: true }),
-            () => buildUsageLine({ includeMonth: true, resetMode: 'none', localToday: false }),
-            () => buildUsageLine({ includeMonth: false, resetMode: 'none', localToday: false })
+            () => buildUsageLine({ includeSecond: true, compactSlot: false, resetMode: 'full', localToday: true }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: true, resetMode: 'full', localToday: true }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: true, resetMode: 'full', localToday: false }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: false, resetMode: 'compact', localToday: true }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: true, resetMode: 'compact', localToday: false }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: false, resetMode: '5h_only', localToday: true }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: true, resetMode: '5h_only', localToday: false }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: false, resetMode: 'none', localToday: true }),
+            () => buildUsageLine({ includeSecond: true, compactSlot: true, resetMode: 'none', localToday: false }),
+            () => buildUsageLine({ includeSecond: false, resetMode: 'none', localToday: false })
           ], maxW);
       if (usageRow) out.push(usageRow);
       if (quotaRow) out.push(quotaRow);

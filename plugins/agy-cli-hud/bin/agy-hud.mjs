@@ -50,6 +50,18 @@ function readStdinBounded(defaultTimeoutMs = 120, maxBytes = 256 * 1024) {
       }
       chunks.push(buf);
       totalBytes += buf.length;
+      if (buf.includes(0x7d)) {
+        const candidate = Buffer.concat(chunks).toString('utf8').trim();
+        const clean = candidate.charCodeAt(0) === 0xfeff ? candidate.slice(1).trim() : candidate;
+        if (clean.startsWith('{') && clean.endsWith('}')) {
+          try {
+            const parsed = JSON.parse(clean);
+            if (parsed && typeof parsed === 'object') {
+              finish();
+            }
+          } catch {}
+        }
+      }
     };
     const onEnd = () => finish();
     const onErr = () => finish();
@@ -447,6 +459,15 @@ async function runSync(args, { persist = true, waitForLockMs = null } = {}) {
         ensurePrivateDir(paths.dataDir);
         writeFileSync(paths.syncStampPath, String(Date.now()), { mode: 0o600 });
       } catch {}
+      try {
+        const { maybeSpawnBackgroundUsageProbe } = await import('../lib/usage_probe.mjs');
+        const liveAgeSec = liveFacts?.observed_at ? Math.max(0, Math.floor(Date.now() / 1000) - Number(liveFacts.observed_at)) : Infinity;
+        maybeSpawnBackgroundUsageProbe(SELF_PATH, paths, {
+          liveQuotas: liveFacts?.quotas || null,
+          liveObservedAtSec: liveFacts?.observed_at || null,
+          isActive: liveAgeSec < 300
+        });
+      } catch {}
     }
 
     if (!quiet) {
@@ -546,6 +567,16 @@ function formatReadableStatus(snap) {
   lines.push(
     `今日用量: ${formatTokensCompact(today.tokens)} tokens (${today.sessions || 0} 会话, 缓存 ${today.cache_hit_percent ?? '--'}%, API 等值 ${formatUsdCompact(today.api_cost_usd)}, 省 ${formatUsdCompact(today.cache_saved_usd)})`
   );
+  const todayByPool = snap.rollups?.today_by_pool;
+  if (todayByPool && typeof todayByPool === 'object') {
+    const gT = todayByPool.gemini || {};
+    const ngT = todayByPool.non_gemini || {};
+    const gPctStr = gT.est_weekly_percent != null ? (formatWeeklyUsedPercent(gT.est_weekly_percent) || `${gT.est_weekly_percent}%`) : '--';
+    const ngPctStr = ngT.est_weekly_percent != null ? (formatWeeklyUsedPercent(ngT.est_weekly_percent) || `${ngT.est_weekly_percent}%`) : '--';
+    lines.push(
+      `今日分池: Gemini ${formatTokensCompact(gT.tokens)} (${formatUsdCompact(gT.api_cost_usd)}, 本机约占周≈${gPctStr} @ $${gT.weekly_pool_usd_basis ?? 800}/周) · 非Gemini ${formatTokensCompact(ngT.tokens)} (${formatUsdCompact(ngT.api_cost_usd)}, 本机约占周≈${ngPctStr} @ $${ngT.weekly_pool_usd_basis ?? 100}/周)`
+    );
+  }
   lines.push(
     `本月用量: ${formatTokensCompact(month.tokens)} tokens (${month.active_days || 0} 活跃天, API 等值 ${formatUsdCompact(month.api_cost_usd)}, 省 ${formatUsdCompact(month.cache_saved_usd)}${sub.leverage_x ? `, 回本 ${sub.leverage_x}×` : ''})`
   );
@@ -685,7 +716,7 @@ async function runColabCommand(args) {
 
 async function runConfigCommand(args) {
   const paths = resolveHudPaths();
-  const [{ loadHudConfig, saveHudConfig }, { isValidTheme, normalizeThemeName, THEME_NAMES }] = await Promise.all([
+  const [{ loadHudConfig, saveHudConfig, VALID_LINE2_SLOTS }, { isValidTheme, normalizeThemeName, THEME_NAMES }] = await Promise.all([
     import('../lib/snapshot.mjs'),
     import('../lib/themes.mjs')
   ]);
@@ -698,7 +729,7 @@ async function runConfigCommand(args) {
     const key = args[1];
     const val = args[2];
     if (!key || val === undefined) {
-      throw new Error('用法：agy-hud config set <lines|scope|color|theme|plan_tier|monthly_paid_usd> <value>');
+      throw new Error('用法：agy-hud config set <lines|scope|color|theme|line2_slot|weekly_pool_usd_gemini|weekly_pool_usd_non_gemini|plan_tier|monthly_paid_usd> <value>');
     }
     const patch = {};
     if (key === 'lines') patch.lines = Number(val);
@@ -708,6 +739,19 @@ async function runConfigCommand(args) {
         throw new Error(`未知主题：${val}（可选：${THEME_NAMES.join(', ')}）`);
       }
       patch.theme = normalizeThemeName(val);
+    }
+    else if (key === 'line2_slot') {
+      if (!VALID_LINE2_SLOTS.includes(val)) {
+        throw new Error(`未知第 2 行槽位：${val}（可选：${VALID_LINE2_SLOTS.join(', ')}）`);
+      }
+      patch.line2_slot = val;
+    }
+    else if (key === 'weekly_pool_usd_gemini' || key === 'weekly_pool_usd_non_gemini') {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 1 || n > 100_000) {
+        throw new Error(`无效周池基准金额：${val}（需为 1–100000 的正数美元）`);
+      }
+      patch[key] = n;
     }
     else if (key === 'monthly_paid_usd') patch.monthly_paid_usd = val === 'null' || val === 'auto' ? null : Number(val);
     else patch[key] = val;
@@ -884,12 +928,16 @@ function printHelp() {
   agy-hud statusline [--lines 1|2|3] [--theme <name>] [--no-color]  同 render（向后兼容别名）
   agy-hud sync [--quiet] [--scope cli_only|all] [--with-colab]       执行 IncrementalJSONL 增量聚合与快照刷新
   agy-hud snapshot [--refresh] [--scope cli_only|all] [--with-colab] 输出 usage-hud.v1.json 机读快照
-  agy-hud status [--json] [--scope cli_only|all] [--with-colab]      查看当前会话/今日/本月/双池自上次重置用量/Colab 概览
+  agy-hud status [--json] [--scope cli_only|all] [--with-colab]      查看当前会话/今日/今日分池/本月/双池自上次重置用量/Colab 概览
+  agy-hud export-reconcile [--label <name>] [--scope cli_only|all] [--out <file>] 导出纯脱敏分池 JSON 供家庭组离线对账
+  agy-hud reconcile <peer.json> [...] [--label <name>] [--no-self] [--json]       合并多方脱敏对账文件，计算共享池分摊占比与未归因缺口
+  agy-hud doctor [--json]                                            只读巡检运行环境、安装一致性、接线与缓存健康度（自动脱敏 ~/）
+  agy-hud usage-probe [--force] [--quiet] [--json]                   通过官方 agy -p /usage 只读刷新本地配额兜底缓存
   agy-hud watch [--interval 1500]                  非 Solo 终端下的轻量实时看板
   agy-hud theme [list|preview [name]|set <name>]   查看、预览或切换配色主题（mocha/latte/frappe/macchiato/nord/dracula）
   agy-hud install-statusline [--lines 2] [--solo-sync] 安全写入 agy settings.json（Solo 下默认异步旁路防强杀）
   agy-hud install-statusline --uninstall           移除 HUD 底栏并完好保留 Solo 桥接
-  agy-hud config show | set <key> <value>          配置分层行数（1/2/3）、主题、统计范围、月费折算
+  agy-hud config show | set <key> <value>          配置分层行数（1/2/3）、第 2 行槽位（local_quota_pct/pool_usd/month）、周池美元基准、主题与统计范围
   agy-hud update [--check|--apply] [--json]        检查或自动更新至最新 GitHub Release（含 SHA-256 校验）
   agy-hud colab <import-secret|login|logout|status|release>
 `);
@@ -950,6 +998,116 @@ async function main() {
       console.log(JSON.stringify(snap || {}, null, 2));
     } else {
       console.log(formatReadableStatus(snap || {}));
+    }
+    return;
+  }
+  if (cmd === 'export-reconcile') {
+    const paths = resolveHudPaths();
+    const scopeOverride = parseScopeOverride(rest);
+    const label = parseFlagValue(rest, '--label', null);
+    const outPath = parseFlagValue(rest, '--out', null);
+    const syncFlags = [
+      '--quiet',
+      ...(scopeOverride ? ['--scope', scopeOverride] : [])
+    ];
+    let persist = true;
+    if (scopeOverride) {
+      const { loadHudConfig } = await import('../lib/snapshot.mjs');
+      persist = scopeOverride === loadHudConfig(paths).scope;
+    }
+    const snap = (await runSync(syncFlags, { persist, waitForLockMs: SYNC_LOCK_WAIT_MS })) || readJsonSafe(paths.snapshotPath, null);
+    const { buildReconcileExport } = await import('../lib/reconcile.mjs');
+    const exported = buildReconcileExport(snap || {}, { label });
+    const body = `${JSON.stringify(exported, null, 2)}\n`;
+    if (outPath) {
+      writeFileSync(outPath, body, { encoding: 'utf8', mode: 0o600 });
+      console.log(`[agy-hud] 已导出脱敏对账文件：${outPath}（不含路径、会话内容、UUID 或邮箱）`);
+    } else {
+      process.stdout.write(body);
+    }
+    return;
+  }
+  if (cmd === 'reconcile') {
+    const paths = resolveHudPaths();
+    const asJson = rest.includes('--json');
+    const noSelf = rest.includes('--no-self');
+    const label = parseFlagValue(rest, '--label', '本机');
+    const scopeOverride = parseScopeOverride(rest);
+    const fileArgs = [];
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--label' || arg === '--scope') {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith('--')) continue;
+      fileArgs.push(arg);
+    }
+    const { buildReconcileExport, formatReconcileReport, reconcileReports } = await import('../lib/reconcile.mjs');
+    const reports = [];
+    if (!noSelf) {
+      const syncFlags = [
+        '--quiet',
+        ...(scopeOverride ? ['--scope', scopeOverride] : [])
+      ];
+      let persist = true;
+      if (scopeOverride) {
+        const { loadHudConfig } = await import('../lib/snapshot.mjs');
+        persist = scopeOverride === loadHudConfig(paths).scope;
+      }
+      const snap = (await runSync(syncFlags, { persist, waitForLockMs: SYNC_LOCK_WAIT_MS })) || readJsonSafe(paths.snapshotPath, null);
+      reports.push(buildReconcileExport(snap || {}, { label }));
+    }
+    for (const fp of fileArgs) {
+      if (!existsSync(fp)) {
+        throw new Error(`找不到对账文件：${fp}`);
+      }
+      const doc = readJsonSafe(fp, null);
+      if (!doc) {
+        throw new Error(`无法解析对账 JSON 文件：${fp}`);
+      }
+      reports.push(doc);
+    }
+    const result = reconcileReports(reports);
+    if (asJson) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(formatReconcileReport(result));
+    }
+    return;
+  }
+  if (cmd === 'doctor') {
+    const paths = resolveHudPaths();
+    const { formatDoctorReport, runDoctor } = await import('../lib/doctor.mjs');
+    const report = await runDoctor({ paths, binPath: SELF_PATH });
+    if (rest.includes('--json')) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatDoctorReport(report));
+    }
+    if (!report.ok) process.exit(1);
+    return;
+  }
+  if (cmd === 'usage-probe') {
+    const paths = resolveHudPaths();
+    const { runUsageProbeOnce } = await import('../lib/usage_probe.mjs');
+    const force = rest.includes('--force');
+    const quiet = rest.includes('--quiet');
+    const asJson = rest.includes('--json');
+    const res = runUsageProbeOnce(paths, { force });
+    if (res.ok && !res.skipped) {
+      await runSync(['--quiet'], { waitForLockMs: SYNC_LOCK_WAIT_MS });
+    }
+    if (!quiet) {
+      if (asJson) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.skipped) {
+        console.log(`[agy-hud] usage-probe 已跳过（${res.reason}）`);
+      } else if (res.ok) {
+        console.log(`[agy-hud] 已通过官方 agy /usage 刷新 ${(res.pools || []).length} 个配额池。`);
+      } else {
+        throw new Error(res.error || '官方 /usage 探测失败');
+      }
     }
     return;
   }

@@ -57,6 +57,8 @@ export function resolveHudPaths() {
     summaryPath: join(dataDir, 'statusline_summary.v1.json'),
     liveSessionPath: join(dataDir, 'live_statusline.v1.json'),
     quotaLedgerPath: join(dataDir, 'quota_daily.v1.json'),
+    usageProbePath: join(dataDir, 'usage_probe.v1.json'),
+    usageProbeLockPath: join(dataDir, 'usage_probe.lock'),
     syncStampPath: join(dataDir, 'last_sync.stamp'),
     soloSyncStampPath: join(dataDir, 'sync.stamp'),
     syncLockPath: join(dataDir, 'sync.lock'),
@@ -79,7 +81,8 @@ export function readJsonSafe(filePath, fallback = null) {
     if (!existsSync(filePath)) return fallback;
     const raw = readFileSync(filePath, 'utf8');
     if (!raw) return fallback;
-    return JSON.parse(raw);
+    const clean = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+    return JSON.parse(clean);
   } catch {
     return fallback;
   }

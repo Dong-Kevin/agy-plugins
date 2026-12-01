@@ -17,17 +17,33 @@ import {
   updateWeeklyQuotaLedger
 } from './quota.mjs';
 import { DEFAULT_THEME, normalizeThemeName } from './themes.mjs';
+import { mergeLiveAndProbeQuotas } from './usage_probe.mjs';
+
+export const VALID_LINE2_SLOTS = ['local_quota_pct', 'pool_usd', 'month'];
+export const DEFAULT_WEEKLY_POOL_USD = {
+  gemini: 800,
+  non_gemini: 100
+};
 
 export const DEFAULT_CONFIG = {
   lines: 2, // 1 | 2 | 3
   scope: 'cli_only', // cli_only | all
   color: true,
   theme: DEFAULT_THEME, // mocha | latte | frappe | macchiato | nord | dracula
+  line2_slot: 'local_quota_pct', // local_quota_pct | pool_usd | month
+  weekly_pool_usd_gemini: DEFAULT_WEEKLY_POOL_USD.gemini,
+  weekly_pool_usd_non_gemini: DEFAULT_WEEKLY_POOL_USD.non_gemini,
   plan_tier: 'auto', // auto | free | plus | pro | ultra
   monthly_paid_usd: null,
   sync_interval_ms: 2000,
   colab_poll_interval_ms: 45000
 };
+
+function sanitizePoolUsdBasis(raw, fallback) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 1 || n > 100_000) return fallback;
+  return Number(n.toFixed(2));
+}
 
 export function loadHudConfig(paths = resolveHudPaths()) {
   const saved = readJsonSafe(paths.configPath, {});
@@ -35,6 +51,9 @@ export function loadHudConfig(paths = resolveHudPaths()) {
   if (![1, 2, 3].includes(Number(cfg.lines))) cfg.lines = 2;
   else cfg.lines = Number(cfg.lines);
   if (!['cli_only', 'all'].includes(cfg.scope)) cfg.scope = 'cli_only';
+  if (!VALID_LINE2_SLOTS.includes(cfg.line2_slot)) cfg.line2_slot = 'local_quota_pct';
+  cfg.weekly_pool_usd_gemini = sanitizePoolUsdBasis(cfg.weekly_pool_usd_gemini, DEFAULT_WEEKLY_POOL_USD.gemini);
+  cfg.weekly_pool_usd_non_gemini = sanitizePoolUsdBasis(cfg.weekly_pool_usd_non_gemini, DEFAULT_WEEKLY_POOL_USD.non_gemini);
   cfg.theme = normalizeThemeName(cfg.theme, DEFAULT_THEME);
   return cfg;
 }
@@ -45,6 +64,9 @@ export function saveHudConfig(partial, paths = resolveHudPaths()) {
   if (![1, 2, 3].includes(Number(next.lines))) next.lines = 2;
   else next.lines = Number(next.lines);
   if (!['cli_only', 'all'].includes(next.scope)) next.scope = 'cli_only';
+  if (!VALID_LINE2_SLOTS.includes(next.line2_slot)) next.line2_slot = 'local_quota_pct';
+  next.weekly_pool_usd_gemini = sanitizePoolUsdBasis(next.weekly_pool_usd_gemini, DEFAULT_WEEKLY_POOL_USD.gemini);
+  next.weekly_pool_usd_non_gemini = sanitizePoolUsdBasis(next.weekly_pool_usd_non_gemini, DEFAULT_WEEKLY_POOL_USD.non_gemini);
   next.theme = normalizeThemeName(next.theme, DEFAULT_THEME);
   writeJsonAtomic(paths.configPath, next, { mode: 0o600, pretty: true });
   return next;
@@ -329,16 +351,17 @@ export function composeSnapshot({
     session_cache_saved_usd: incSession?.session_cache_saved_usd ?? 0
   };
 
-  // Quotas: prefer live statusLine callback -> previous snapshot -> desktop host cache
+  // Quotas: merge live statusLine callback & official /usage probe -> previous snapshot -> desktop host cache
   const todayKey = incrementalResult?.todayKey || formatLocalDateKey(effectiveNowMs);
   const resolvedScope = incrementalResult?.rollups?.scope || cfg.scope;
+  const probeDoc = readJsonSafe(paths.usageProbePath, null);
+  const mergedLiveProbe = mergeLiveAndProbeQuotas(live?.quotas, live?.observed_at, probeDoc, { nowMs: effectiveNowMs });
   let quotas = { source: 'none', stale: true, pools: [] };
-  if (live?.quotas?.pools?.length) {
-    const ageSec = nowSec - (live.observed_at || 0);
+  if (mergedLiveProbe?.pools?.length) {
     quotas = {
-      source: live.quotas.source || 'agy_statusline',
-      stale: ageSec > 300,
-      pools: live.quotas.pools
+      source: mergedLiveProbe.source,
+      stale: mergedLiveProbe.stale,
+      pools: mergedLiveProbe.pools
     };
   } else {
     const prevSnap = readJsonSafe(paths.snapshotPath, null);
@@ -375,6 +398,19 @@ export function composeSnapshot({
           : effectiveNowMs);
     const updated = updateWeeklyQuotaLedger(quotaLedger, live.quotas.pools, {
       nowMs: liveObsMs,
+      onlyIfNewer: true
+    });
+    quotaLedger = updated.ledger;
+    if (updated.changed) quotaLedgerChanged = true;
+  }
+  if (probeDoc?.ok && Array.isArray(probeDoc.pools) && probeDoc.pools.length) {
+    const probeObsMs = Number.isFinite(Number(probeDoc.probed_at_ms))
+      ? Number(probeDoc.probed_at_ms)
+      : (Number.isFinite(Number(probeDoc.probed_at)) && Number(probeDoc.probed_at) > 0
+          ? Number(probeDoc.probed_at) * 1000
+          : effectiveNowMs);
+    const updated = updateWeeklyQuotaLedger(quotaLedger, probeDoc.pools, {
+      nowMs: probeObsMs,
       onlyIfNewer: true
     });
     quotaLedger = updated.ledger;
@@ -505,6 +541,35 @@ export function composeSnapshot({
     error: rawColab.error ?? null
   };
 
+  const todayLocalStart = new Date(effectiveNowMs);
+  todayLocalStart.setHours(0, 0, 0, 0);
+  const todayStartMs = todayLocalStart.getTime();
+  const buildTodayPoolMetrics = (poolId, basisUsd) => {
+    const agg = aggregateUsageSince(incrementalResult?.state || null, {
+      scope: resolvedScope,
+      poolId,
+      sinceMs: todayStartMs,
+      untilMs: effectiveNowMs + 60_000
+    });
+    const cost = Number((agg?.api_cost_usd || 0).toFixed(4));
+    const basis = sanitizePoolUsdBasis(basisUsd, DEFAULT_WEEKLY_POOL_USD[poolId] || 100);
+    const estPct = basis > 0 ? Number(((cost / basis) * 100).toFixed(1)) : null;
+    return {
+      tokens: agg?.tokens || 0,
+      turns: agg?.turns || 0,
+      sessions: agg?.sessions || 0,
+      cache_hit_percent: agg?.cache_hit_percent ?? null,
+      api_cost_usd: cost,
+      cache_saved_usd: Number((agg?.cache_saved_usd || 0).toFixed(4)),
+      weekly_pool_usd_basis: basis,
+      est_weekly_percent: estPct
+    };
+  };
+  const todayByPool = {
+    gemini: buildTodayPoolMetrics('gemini', cfg.weekly_pool_usd_gemini),
+    non_gemini: buildTodayPoolMetrics('non_gemini', cfg.weekly_pool_usd_non_gemini)
+  };
+
   const todayRollup = incrementalResult?.rollups?.today || {
     tokens: 0, sessions: 0, turns: 0, cache_hit_percent: null, api_cost_usd: 0, cache_saved_usd: 0
   };
@@ -520,6 +585,7 @@ export function composeSnapshot({
     rollups: {
       scope: incrementalResult?.rollups?.scope || cfg.scope,
       today: todayRollup,
+      today_by_pool: todayByPool,
       month: monthRollup,
       subscription: {
         plan_tier: planTier,
@@ -533,7 +599,8 @@ export function composeSnapshot({
         api_cost_usd: todayRollup.api_cost_usd,
         cache_saved_usd: todayRollup.cache_saved_usd,
         sessions: todayRollup.sessions,
-        avg_cache_hit_percent: todayRollup.cache_hit_percent
+        avg_cache_hit_percent: todayRollup.cache_hit_percent,
+        by_pool: todayByPool
       },
       month: {
         total_tokens: monthRollup.tokens,
@@ -561,6 +628,7 @@ export function composeSnapshot({
     lines: cfg.lines,
     color: cfg.color,
     theme: cfg.theme,
+    line2_slot: cfg.line2_slot,
     session_id: activeSession.conversation_id,
     model_pool: resolvedModelPool !== 'unknown' ? resolvedModelPool : null,
     ctx_pct: activeSession.context_used_percent,
@@ -578,6 +646,14 @@ export function composeSnapshot({
     today_tokens: snapshot.rollups.today.tokens,
     today_cost: snapshot.rollups.today.api_cost_usd,
     today_usd: snapshot.rollups.today.api_cost_usd,
+    today_pools: {
+      g_cost: todayByPool.gemini.api_cost_usd,
+      g_pct: todayByPool.gemini.est_weekly_percent,
+      g_basis: todayByPool.gemini.weekly_pool_usd_basis,
+      ng_cost: todayByPool.non_gemini.api_cost_usd,
+      ng_pct: todayByPool.non_gemini.est_weekly_percent,
+      ng_basis: todayByPool.non_gemini.weekly_pool_usd_basis
+    },
     month_tokens: snapshot.rollups.month.tokens,
     month_cost: snapshot.rollups.month.api_cost_usd,
     quota_day: todayKey,

@@ -209,7 +209,10 @@ function packageAgyCliHud() {
     ['lib/snapshot.mjs', false],
     ['lib/themes.mjs', false],
     ['lib/statusline.mjs', false],
-    ['lib/updater.mjs', false]
+    ['lib/updater.mjs', false],
+    ['lib/reconcile.mjs', false],
+    ['lib/usage_probe.mjs', false],
+    ['lib/doctor.mjs', false]
   ];
 
   const entries = relFiles.map(([rel, executable]) => {

@@ -41,7 +41,7 @@ import {
   runIncrementalSync,
   scanTranscriptFileIncremental
 } from '../lib/incremental.mjs';
-import { resolveHudPaths } from '../lib/paths.mjs';
+import { readJsonSafe, resolveHudPaths } from '../lib/paths.mjs';
 import { classifyModelQuotaPool } from '../lib/pricing.mjs';
 import {
   applyWeeklyPoolObservation,
@@ -53,15 +53,24 @@ import {
   updateWeeklyQuotaLedger,
   WEEKLY_WINDOW_SEC
 } from '../lib/quota.mjs';
-import { composeSnapshot } from '../lib/snapshot.mjs';
+import { buildReconcileExport, formatReconcileReport, RECONCILE_SCHEMA, reconcileReports } from '../lib/reconcile.mjs';
+import { composeSnapshot, loadHudConfig, saveHudConfig } from '../lib/snapshot.mjs';
 import {
   decodeGenMetadataTimingRow,
   enrichSessionsWithSqliteTiming,
-  isSqliteAvailable
+  isSqliteAvailable,
+  supportsSqliteImmutable
 } from '../lib/sqlite_timing.mjs';
 import { configureAgyStatusLine, measureDisplayWidth, renderStatusLine } from '../lib/statusline.mjs';
 import { hexToAnsi256, hexToAnsiFg, THEME_NAMES, THEMES } from '../lib/themes.mjs';
 import { compareSemver, extractZipBuffer, parseSemver } from '../lib/updater.mjs';
+import {
+  mergeLiveAndProbeQuotas,
+  parseOfficialUsageOutput,
+  runUsageProbeOnce,
+  shouldTriggerUsageProbe
+} from '../lib/usage_probe.mjs';
+import { formatDoctorReport, redactHomePath, runDoctor } from '../lib/doctor.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
@@ -92,7 +101,11 @@ function testZeroCdpCompliance() {
     'lib/colab.mjs',
     'lib/snapshot.mjs',
     'lib/themes.mjs',
-    'lib/statusline.mjs'
+    'lib/statusline.mjs',
+    'lib/updater.mjs',
+    'lib/reconcile.mjs',
+    'lib/usage_probe.mjs',
+    'lib/doctor.mjs'
   ]) {
     const src = readFileSync(join(PLUGIN_ROOT, rel), 'utf8');
     assert.ok(!/DevToolsActivePort/i.test(src), `${rel} must never touch DevToolsActivePort / CDP`);
@@ -103,6 +116,15 @@ function testZeroCdpCompliance() {
     assert.ok(!/tun\/m\/ccu-info/i.test(src), `${rel} must never call private tun/m/ccu-info endpoint`);
     assert.ok(!/keepAliveColabRuntime|tryAcquireColabRuntimeOnce/i.test(src), `${rel} must not contain auto-keepalive or GPU acquisition logic`);
     assert.ok(!/POST['"],\s*['"]\/v1beta\/runtimes/i.test(src), `${rel} must not POST /v1beta/runtimes for GPU sniping`);
+    assert.ok(!/daily-cloudcode-pa\.googleapis\.com/i.test(src), `${rel} must never call unofficial cloudcode internal endpoint`);
+    assert.ok(!/\/usr\/bin\/security\b|cmdkey\b|secret-tool\b/i.test(src), `${rel} must never access OS Keychain / Credential Manager`);
+  }
+  const binSrc = readFileSync(BIN_PATH, 'utf8');
+  for (const lazyMod of ['reconcile.mjs', 'usage_probe.mjs', 'doctor.mjs']) {
+    assert.ok(
+      !new RegExp(`^import\\s+.*${lazyMod.replace('.', '\\.')}`, 'm').test(binSrc),
+      `bin/agy-hud.mjs must dynamically import ${lazyMod} so hot path stays minimal`
+    );
   }
   pass('Compliance gate: zero CDP, zero host config mutation, zero app.asar access & zero high-risk Colab logic');
 }
@@ -1021,6 +1043,9 @@ function testIsolatedInstallUninstall() {
     assert.ok(existsSync(join(tempPlugins, 'agy-cli-hud', 'plugin.json')));
     assert.ok(existsSync(join(tempPlugins, 'agy-cli-hud', 'bin', 'agy-hud.mjs')));
     assert.ok(existsSync(join(tempPlugins, 'agy-cli-hud', 'lib', 'sqlite_timing.mjs')));
+    assert.ok(existsSync(join(tempPlugins, 'agy-cli-hud', 'lib', 'reconcile.mjs')));
+    assert.ok(existsSync(join(tempPlugins, 'agy-cli-hud', 'lib', 'usage_probe.mjs')));
+    assert.ok(existsSync(join(tempPlugins, 'agy-cli-hud', 'lib', 'doctor.mjs')));
     assert.ok(existsSync(join(tempBin, 'agy-hud')));
 
     const helpOut = execFileSync(join(tempBin, 'agy-hud'), ['--help'], { env, encoding: 'utf8' });
@@ -2306,10 +2331,24 @@ function testSinceLastResetUsageTracking() {
     assert.equal(slGeminiRows.length, 3, `3-line Plan A must emit 3 rows:\n${slGeminiOut}`);
     assert.ok(
       slGeminiRows[1].includes('今日 20.8M ($9.35)') &&
-      slGeminiRows[1].includes('本月 4.10B ($2071)') &&
+      slGeminiRows[1].includes('本机约占周') &&
       slGeminiRows[1].includes('G重置 5h 51K') &&
       slGeminiRows[1].includes('周 152K'),
-      `3-line Line 2 must render Gemini since-reset summary:\n${slGeminiRows[1]}`
+      `3-line Line 2 must render Gemini since-reset summary & local estimate slot:\n${slGeminiRows[1]}`
+    );
+    const slGeminiMonthOut = stripAnsi(renderStatusLine({
+      conversation_id: convCliA,
+      terminal_width: 120,
+      model: { id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon (XHigh)' },
+      context_window: { context_window_size: 1_000_000, used_percentage: 20 },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.78, resets_at: g5hResetSec },
+        'gemini-weekly': { remaining_fraction: 0.64, resets_at: gWkResetSec }
+      }
+    }, slSummaryFor3L, { lines: 3, color: false, line2Slot: 'month', nowMs }));
+    assert.ok(
+      slGeminiMonthOut.split('\n')[1].includes('本月 4.10B ($2071)'),
+      `line2Slot=month must render monthly rollup:\n${slGeminiMonthOut}`
     );
     assert.ok(measureDisplayWidth(slGeminiRows[1]) <= 120);
 
@@ -2563,6 +2602,314 @@ async function testRound1HardeningRegressions() {
   }
 }
 
+async function testBatch1ReconcileDoctorProbeAndHardening() {
+  const work = mkdtempSync(join(tmpdir(), 'agy-hud-batch1-'));
+  const prevHome = process.env.AGY_HUD_HOME;
+  const prevNested = process.env.AGY_HUD_NESTED;
+  const prevDisableProbe = process.env.AGY_HUD_DISABLE_USAGE_PROBE;
+  const prevCliBin = process.env.AGY_CLI_BIN;
+  try {
+    process.env.AGY_HUD_HOME = work;
+    delete process.env.AGY_HUD_NESTED;
+    delete process.env.AGY_HUD_DISABLE_USAGE_PROBE;
+    const paths = resolveHudPaths();
+
+    // 1. UTF-8 BOM stripping in readJsonSafe + SQLite immutable=1 version gate
+    const bomFile = join(work, 'bom.json');
+    writeFileSync(bomFile, '\uFEFF{"lines":3,"line2_slot":"pool_usd"}', 'utf8');
+    const bomParsed = readJsonSafe(bomFile, null);
+    assert.equal(bomParsed?.lines, 3, 'readJsonSafe must strip leading UTF-8 BOM');
+    assert.equal(bomParsed?.line2_slot, 'pool_usd');
+    assert.equal(supportsSqliteImmutable('22.14.0'), false);
+    assert.equal(supportsSqliteImmutable('22.15.0'), true);
+    assert.equal(supportsSqliteImmutable('23.9.0'), false);
+    assert.equal(supportsSqliteImmutable('23.10.0'), true);
+    assert.equal(supportsSqliteImmutable('24.0.0'), true);
+
+    // 2. Stdin complete-JSON early exit (must NOT block for full 800ms when pipe stays open)
+    const earlyRes = await new Promise((resolvePromise, rejectPromise) => {
+      const t0 = Date.now();
+      const child = spawn(process.execPath, [BIN_PATH, 'render', '--no-color'], {
+        env: {
+          ...process.env,
+          AGY_HUD_HOME: work,
+          AGY_HUD_NO_BG_SYNC: '1',
+          AGY_HUD_STDIN_TIMEOUT_MS: '800'
+        },
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+      child.on('error', rejectPromise);
+      child.on('close', (code) => {
+        resolvePromise({ code, elapsedMs: Date.now() - t0, out });
+      });
+      child.stdin.write(JSON.stringify({
+        conversation_id: '00000000-0000-4000-8000-000000000101',
+        context_window: { used_percentage: 22, context_window_size: 1_000_000 }
+      }));
+      // Intentionally do NOT call child.stdin.end() to simulate open agy pipe (#698)
+    });
+    assert.equal(earlyRes.code, 0);
+    assert.ok(earlyRes.out.includes('22%'), `Early-exit stdin render must emit context pct:\n${earlyRes.out}`);
+    assert.ok(
+      earlyRes.elapsedMs < 650,
+      `Complete JSON stdin must exit early instead of waiting full 800ms timeout (took ${earlyRes.elapsedMs}ms)`
+    );
+
+    // 3. Line 2 slot modes (local_quota_pct / pool_usd / month), weekly pool USD basis & status display
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const txDirG = join(paths.cliBrainDir, '00000000-0000-4000-8000-000000000102', '.system_generated', 'logs');
+    const txDirNg = join(paths.cliBrainDir, '00000000-0000-4000-8000-000000000103', '.system_generated', 'logs');
+    mkdirSync(txDirG, { recursive: true });
+    mkdirSync(txDirNg, { recursive: true });
+    // Gemini turn: 4M input @ $3/M = $12.00 -> 1.5% of $800 weekly pool
+    writeFileSync(join(txDirG, 'transcript.jsonl'), `${JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      step_index: 1,
+      model: 'gemini-4-neon',
+      created_at: new Date(nowMs - 120_000).toISOString(),
+      input_tokens: 4_000_000,
+      output_tokens: 0,
+      cache_read_tokens: 0
+    })}\n`, 'utf8');
+    // Non-Gemini turn: 400K input @ $4/M = $1.60 -> 1.6% of $100 weekly pool
+    writeFileSync(join(txDirNg, 'transcript.jsonl'), `${JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      step_index: 1,
+      model: 'claude-opus-5-5',
+      created_at: new Date(nowMs - 60_000).toISOString(),
+      input_tokens: 400_000,
+      output_tokens: 0,
+      cache_read_tokens: 0
+    })}\n`, 'utf8');
+
+    const envIso = { ...process.env, AGY_HUD_HOME: work, AGY_HUD_NO_BG_SYNC: '1', AGY_HUD_DISABLE_USAGE_PROBE: '1' };
+    saveHudConfig({ lines: 3, line2_slot: 'local_quota_pct', weekly_pool_usd_gemini: 800, weekly_pool_usd_non_gemini: 100 }, paths);
+    const inc = runIncrementalSync({ scope: 'cli_only', paths, persist: true, nowMs });
+    const liveFacts = {
+      observed_at: nowSec,
+      observed_at_ms: nowMs,
+      has_stdin_payload: true,
+      conversation_id: '00000000-0000-4000-8000-000000000102',
+      model_id: 'gemini-4-neon',
+      model_display: 'Gemini 4 Neon',
+      context_used_tokens: 100_000,
+      context_window_size: 1_000_000,
+      context_used_percent: 10,
+      quotas: normalizeAgyQuotaMap({
+        'gemini-5h': { remaining_fraction: 0.94, resets_at: nowSec + 10_800 },
+        'gemini-weekly': { remaining_fraction: 0.96, resets_at: nowSec + 400_000 },
+        '3p-5h': { remaining_fraction: 0.98, resets_at: nowSec + 14_400 },
+        '3p-weekly': { remaining_fraction: 0.97, resets_at: nowSec + 420_000 }
+      }, { nowMs })
+    };
+    const { snapshot, summary } = composeSnapshot({
+      incrementalResult: inc,
+      buildSessionFn: buildSessionMetricsFromIncremental,
+      liveFacts,
+      config: loadHudConfig(paths),
+      paths,
+      nowMs,
+      persist: true
+    });
+    assert.equal(snapshot.rollups.today_by_pool.gemini.api_cost_usd, 12);
+    assert.equal(snapshot.rollups.today_by_pool.gemini.est_weekly_percent, 1.5);
+    assert.equal(snapshot.rollups.today_by_pool.non_gemini.api_cost_usd, 1.6);
+    assert.equal(snapshot.rollups.today_by_pool.non_gemini.est_weekly_percent, 1.6);
+    assert.ok(Buffer.byteLength(JSON.stringify(summary), 'utf8') < 4096, 'Summary must stay < 4KB with today_pools');
+
+    const linePct = stripAnsi(renderStatusLine({ terminal_width: 130, conversation_id: liveFacts.conversation_id }, summary, { lines: 3, color: false, nowMs }));
+    assert.ok(linePct.includes('本机约占周 G1.5% 非G1.6%'), `Default line2_slot=local_quota_pct must show per-pool estimate:\n${linePct}`);
+    for (const w of [60, 75, 90, 105, 120, 140]) {
+      const r = stripAnsi(renderStatusLine({ terminal_width: w, conversation_id: liveFacts.conversation_id }, summary, { lines: 3, color: false, nowMs }));
+      for (const row of r.split('\n')) {
+        assert.ok(measureDisplayWidth(row) <= w, `Line2 local_quota_pct row must fit width ${w}: "${row}" (${measureDisplayWidth(row)})`);
+      }
+    }
+
+    const lineUsd = stripAnsi(renderStatusLine({ terminal_width: 130, conversation_id: liveFacts.conversation_id }, summary, { lines: 3, color: false, line2Slot: 'pool_usd', nowMs }));
+    assert.ok(lineUsd.includes('分池 G$12.0 非G$1.60'), `line2_slot=pool_usd must show exact USD split:\n${lineUsd}`);
+    const lineMonth = stripAnsi(renderStatusLine({ terminal_width: 130, conversation_id: liveFacts.conversation_id }, summary, { lines: 3, color: false, line2Slot: 'month', nowMs }));
+    assert.ok(lineMonth.includes('本月 '), `line2_slot=month must restore monthly rollup:\n${lineMonth}`);
+
+    // Config validation rejects invalid slot or out-of-range basis
+    assert.throws(
+      () => execFileSync(process.execPath, [BIN_PATH, 'config', 'set', 'line2_slot', 'invalid_slot'], { env: envIso, stdio: 'pipe' }),
+      'Invalid line2_slot must fail cleanly'
+    );
+    assert.throws(
+      () => execFileSync(process.execPath, [BIN_PATH, 'config', 'set', 'weekly_pool_usd_gemini', '0'], { env: envIso, stdio: 'pipe' }),
+      'Non-positive weekly_pool_usd_gemini must fail cleanly'
+    );
+    const statusOut = execFileSync(process.execPath, [BIN_PATH, 'status'], { env: envIso, encoding: 'utf8' });
+    assert.ok(statusOut.includes('今日分池:') && statusOut.includes('本机约占周≈1.5%'), `agy-hud status must include per-pool breakdown:\n${statusOut}`);
+
+    // 4. Zero-server offline family reconciliation (export-reconcile + reconcile)
+    const expMe = buildReconcileExport(snapshot, { label: '母号', nowMs });
+    assert.equal(expMe.schema, RECONCILE_SCHEMA);
+    const expMeStr = JSON.stringify(expMe);
+    assert.ok(!expMeStr.includes(work), 'Reconcile export must never leak local paths');
+    assert.ok(!expMeStr.includes('00000000-0000-4000-8000-000000000102'), 'Reconcile export must never leak session UUIDs');
+
+    const peerReport = {
+      schema: RECONCILE_SCHEMA,
+      exported_at: nowSec - 20,
+      day_key: expMe.day_key,
+      label: '同事',
+      scope: 'cli_only',
+      today_total: { tokens: 2_000_000, api_cost_usd: 6.4, turns: 12 },
+      today_by_pool: {
+        gemini: { tokens: 1_500_000, api_cost_usd: 4.0, turns: 8, weekly_pool_usd_basis: 800 },
+        non_gemini: { tokens: 500_000, api_cost_usd: 2.4, turns: 4, weekly_pool_usd_basis: 100 }
+      },
+      pools: {
+        gemini: {
+          five_hour: { resets_at: nowSec + 10_800, window_start_at: nowSec - 7200, remaining_percent: 94, used_percent: 6, window_status: 'active', local_tokens: 1_500_000, local_api_cost_usd: 4.0, local_turns: 8 },
+          weekly: { resets_at: nowSec + 400_000, window_start_at: nowSec - 204_800, remaining_percent: 96, used_percent: 4, window_status: 'active', local_tokens: 1_500_000, local_api_cost_usd: 4.0, local_turns: 8 },
+          weekly_used_today_percent: 4.0,
+          weekly_reset_count_today: 0,
+          weekly_baseline_complete: true
+        },
+        non_gemini: {
+          five_hour: { resets_at: nowSec + 14_400, window_start_at: nowSec - 3600, remaining_percent: 80, used_percent: 20, window_status: 'active', local_tokens: 500_000, local_api_cost_usd: 2.4, local_turns: 4 },
+          weekly: { resets_at: nowSec + 420_000, window_start_at: nowSec - 184_800, remaining_percent: 97, used_percent: 3, window_status: 'active', local_tokens: 500_000, local_api_cost_usd: 2.4, local_turns: 4 },
+          weekly_used_today_percent: 4.0,
+          weekly_reset_count_today: 0,
+          weekly_baseline_complete: true
+        }
+      },
+      pool_usd_basis: { gemini_weekly: 800, non_gemini_weekly: 100 }
+    };
+    const rec = reconcileReports([expMe, peerReport], { nowMs });
+    assert.equal(rec.pools.gemini.today.combined_api_cost_usd, 16);
+    assert.equal(rec.pools.gemini.today.members[0].share_percent, 75, 'Me ($12 / $16) must have exact 75% Gemini share');
+    assert.equal(rec.pools.gemini.today.members[1].share_percent, 25, 'Peer ($4 / $16) must have exact 25% Gemini share');
+    assert.equal(rec.pools.gemini.today.notable_gap, true, 'Expected $32 (4% of $800) vs $16 recorded must trigger notable unattributed gap');
+    assert.equal(rec.disagreements.length, 1, 'Non-Gemini 5h 98% vs 80% within 20s must flag shared-pool disagreement');
+    const recText = formatReconcileReport(rec);
+    assert.ok(recText.includes('共享读数冲突') && recText.includes('占比 75%'));
+
+    // CLI E2E export-reconcile & reconcile
+    const peerFile = join(work, 'peer.json');
+    const myFile = join(work, 'me.json');
+    writeFileSync(peerFile, JSON.stringify(peerReport), 'utf8');
+    execFileSync(process.execPath, [BIN_PATH, 'export-reconcile', '--label', '我', '--out', myFile], { env: envIso, encoding: 'utf8' });
+    assert.ok(existsSync(myFile));
+    const cliRecJson = JSON.parse(
+      execFileSync(process.execPath, [BIN_PATH, 'reconcile', peerFile, '--label', '我', '--json'], { env: envIso, encoding: 'utf8' })
+    );
+    assert.equal(cliRecJson.member_count, 2);
+    assert.equal(cliRecJson.pools.gemini.today.members[0].share_percent, 75);
+
+    // 5. Official `/usage` probe parser, mock executable, recursion guard, backoff & merge
+    const future5h = nowSec + 9000;
+    const futureWk = nowSec + 350_000;
+    const rawUsageWithAnsi = `\x1b[32mFetching...\x1b[0m\n${JSON.stringify({
+      quota: {
+        'Orchestrator (Neon) 5h': { remaining_fraction: 0.85, resets_at: future5h },
+        'gemini-argon-wtu-weekly': { remaining_fraction: 0.91, resets_at: futureWk },
+        '3p-5h': { remaining_fraction: 1.0, reset_time: '1970-01-01T00:00:00Z' },
+        '3p-weekly': { remaining_fraction: 0.72, resets_at: nowSec - 1200 }
+      }
+    })}`;
+    const parsedUsage = parseOfficialUsageOutput(rawUsageWithAnsi, { nowMs });
+    assert.ok(parsedUsage && parsedUsage.pools.length === 2);
+    const pg = parsedUsage.pools.find((p) => p.id === 'gemini');
+    const png = parsedUsage.pools.find((p) => p.id === 'non_gemini');
+    assert.equal(pg.five_hour_remaining_percent, 85);
+    assert.equal(pg.weekly_remaining_percent, 91);
+    assert.equal(png.five_hour_resets_at, null, 'Epoch-0 sentinel must normalize to null resets_at');
+    assert.equal(png.weekly_resets_at, null, 'Expired resets_at must be filtered');
+
+    // Mock `agy` executable that verifies AGY_HUD_NESTED=1 and AGY_CLI_DISABLE_AUTO_UPDATE=true
+    const mockAgy = join(work, 'mock-agy.sh');
+    const probeEnvDump = join(work, 'probe-env.json');
+    writeFileSync(mockAgy, `#!/usr/bin/env node
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(probeEnvDump)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  nested: process.env.AGY_HUD_NESTED || null,
+  noAutoUpd: process.env.AGY_CLI_DISABLE_AUTO_UPDATE || null
+}));
+console.log(JSON.stringify({
+  quota: {
+    'gemini-5h': { remaining_fraction: 0.88, resets_at: ${future5h} },
+    'gemini-weekly': { remaining_fraction: 0.92, resets_at: ${futureWk} },
+    '3p-5h': { remaining_fraction: 0.95, resets_at: ${future5h} },
+    '3p-weekly': { remaining_fraction: 0.93, resets_at: ${futureWk} }
+  }
+}));
+`, 'utf8');
+    chmodSync(mockAgy, 0o755);
+    process.env.AGY_CLI_BIN = mockAgy;
+
+    const probe1 = runUsageProbeOnce(paths, { nowMs, force: true });
+    assert.equal(probe1.ok, true);
+    assert.equal(probe1.pools.length, 2);
+    const dumped = JSON.parse(readFileSync(probeEnvDump, 'utf8'));
+    assert.deepEqual(dumped.argv, ['-p', '/usage', '--output-format', 'json']);
+    assert.equal(dumped.nested, '1', 'Official /usage probe must set AGY_HUD_NESTED=1');
+    assert.equal(dumped.noAutoUpd, 'true', 'Official /usage probe must set AGY_CLI_DISABLE_AUTO_UPDATE=true');
+    // Cooldown skips immediate non-forced repeat
+    const probe2 = runUsageProbeOnce(paths, { nowMs: nowMs + 5000, force: false });
+    assert.equal(probe2.skipped, true);
+    assert.equal(probe2.reason, 'cooldown');
+    // Recursion guard blocks nested calls
+    process.env.AGY_HUD_NESTED = '1';
+    assert.equal(shouldTriggerUsageProbe(paths, { nowMs: nowMs + 999_000, force: true }), false);
+    const probeNested = runUsageProbeOnce(paths, { nowMs: nowMs + 999_000, force: true });
+    assert.equal(probeNested.skipped, true);
+    assert.equal(probeNested.reason, 'nested_guard');
+    delete process.env.AGY_HUD_NESTED;
+
+    // Merge prefers newer reset cycle and conservative lower remaining within same window
+    const merged = mergeLiveAndProbeQuotas(
+      {
+        source: 'agy_statusline',
+        pools: [{ id: 'gemini', label: 'Gemini', five_hour_remaining_percent: 90, five_hour_resets_at: future5h, weekly_remaining_percent: 95, weekly_resets_at: futureWk - 5000 }]
+      },
+      nowSec - 30,
+      {
+        probed_at: nowSec,
+        pools: [{ id: 'gemini', label: 'Gemini', five_hour_remaining_percent: 88, five_hour_resets_at: future5h, weekly_remaining_percent: 92, weekly_resets_at: futureWk }]
+      },
+      { nowMs }
+    );
+    assert.equal(merged.pools[0].five_hour_remaining_percent, 88, 'Same-window merge within 120s must pick lower remaining');
+    assert.equal(merged.pools[0].weekly_resets_at, futureWk, 'Merge must pick newer weekly reset cycle');
+
+    // 6. Pure read-only `doctor` diagnostics & home path redaction
+    assert.equal(redactHomePath(join(work, 'sub', 'a.json'), work), '~/sub/a.json');
+    writeFileSync(paths.syncLockPath, JSON.stringify({ pid: 99999999, ts: nowMs - 120_000 }), 'utf8');
+    const docReport = await runDoctor({ paths, binPath: BIN_PATH, nowMs });
+    assert.equal(docReport.schema, 'agy-hud-doctor.v1');
+    assert.equal(docReport.ok, true);
+    assert.equal(docReport.checks.find((c) => c.id === 'locks')?.status, 'warn', 'Doctor must flag stale dead-PID sync.lock');
+    const docText = formatDoctorReport(docReport);
+    assert.ok(!docText.includes(work), `Doctor output must redact home dir (${work}) to ~/:\n${docText}`);
+    assert.ok(docText.includes('~/.gemini/antigravity-cli/cache/agy-cli-hud'));
+    const docCliJson = JSON.parse(execFileSync(process.execPath, [BIN_PATH, 'doctor', '--json'], { env: envIso, encoding: 'utf8' }));
+    assert.equal(docCliJson.schema, 'agy-hud-doctor.v1');
+    assert.ok(!JSON.stringify(docCliJson).includes(work), 'Doctor --json must also redact home dir to ~/');
+
+    pass('Batch 1 upgrades (BOM/immutable/stdin early-exit, line2 per-pool estimate, offline reconcile, official /usage probe & doctor)');
+  } finally {
+    if (prevHome === undefined) delete process.env.AGY_HUD_HOME;
+    else process.env.AGY_HUD_HOME = prevHome;
+    if (prevNested === undefined) delete process.env.AGY_HUD_NESTED;
+    else process.env.AGY_HUD_NESTED = prevNested;
+    if (prevDisableProbe === undefined) delete process.env.AGY_HUD_DISABLE_USAGE_PROBE;
+    else process.env.AGY_HUD_DISABLE_USAGE_PROBE = prevDisableProbe;
+    if (prevCliBin === undefined) delete process.env.AGY_CLI_BIN;
+    else process.env.AGY_CLI_BIN = prevCliBin;
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   testZeroCdpCompliance();
   testIncrementalJsonlAndRollup();
@@ -2578,6 +2925,7 @@ async function main() {
   testIsolatedInstallUninstall();
   await testAutoUpdater();
   await testRound1HardeningRegressions();
+  await testBatch1ReconcileDoctorProbeAndHardening();
   console.log('[agy-cli-hud] All plugin checks passed.');
 }
 

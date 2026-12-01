@@ -15,9 +15,20 @@
 
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const CONV_ID_RE = /^[0-9a-f-]{8,64}$/i;
 const MAX_STAT_VALUE = 100_000_000;
+
+export function supportsSqliteImmutable(nodeVersion = process.versions.node) {
+  const parts = String(nodeVersion || '').split('.').map((n) => Number.parseInt(n, 10));
+  const major = parts[0] || 0;
+  const minor = parts[1] || 0;
+  if (major >= 24) return true;
+  if (major === 23 && minor >= 10) return true;
+  if (major === 22 && minor >= 15) return true;
+  return false;
+}
 
 let sqliteLoadPromise = null;
 let cachedDatabaseSync = null;
@@ -330,7 +341,18 @@ export async function readLatestGenTimingFromSqlite(convDbPath, { timeoutMs = 20
   let db = null;
   try {
     const safeTimeout = Math.max(20, Number(timeoutMs) || 200);
-    db = new cachedDatabaseSync(convDbPath, { readOnly: true, timeout: safeTimeout });
+    const hasWal = existsSync(`${convDbPath}-wal`);
+    if (!hasWal && supportsSqliteImmutable()) {
+      try {
+        const immutableUri = `${pathToFileURL(convDbPath).href}?immutable=1`;
+        db = new cachedDatabaseSync(immutableUri, { readOnly: true, timeout: safeTimeout });
+      } catch {
+        db = null;
+      }
+    }
+    if (!db) {
+      db = new cachedDatabaseSync(convDbPath, { readOnly: true, timeout: safeTimeout });
+    }
     const cols = getTableColumns(db, 'gen_metadata');
     if (!cols.has('idx') || !cols.has('data')) {
       return { status: 'ok', timing: null };
